@@ -48,6 +48,7 @@ from fox3d.cyclecount_api import cyclecount_router
 from fox3d.materials_lot_ops_api import materials_lot_ops_router
 from fox3d.packaging_v2_api import packaging_v2_router
 from fox3d.portfolio_api import portfolio_router
+from fox3d.kd_production_api import kd_production_router
 from fox3d.prototype_api import prototype_router
 from fox3d.recipe_admin_api import recipe_router
 from fox3d.station import ADMIN_STATION_STATUSES, STATION_CAPS
@@ -1814,6 +1815,7 @@ def create_app(platform: Platform | None = None) -> FastAPI:
     app.include_router(materials_lot_ops_router(platform_provider))
     app.include_router(prototype_router(platform_provider))
     app.include_router(portfolio_router(platform_provider))
+    app.include_router(kd_production_router(platform_provider))
     app.include_router(packaging_v2_router())
     for page in page_routers(lambda: platform if platform is not None else get_platform()):
         app.include_router(page)

@@ -680,6 +680,9 @@ class KdFactory:
             pack_cost = rec["packing"]["packagingCost"]
             ship = rec["shipping"]["logisticsFee"]
             landed = self.landed_cost(spec, rec["bom"], nest, rec["packing"], rec["weight"], rec["shipping"], rec["difficulty"])
+            non_material = sum(landed[k] for k in ("hardwareCost", "processingCost", "packagingCost", "logisticsCost", "assemblyCost"))
+            unit_cost = (landed["unitLandedCost"] - non_material) / q + non_material
+            price = float(rec["landed"]["suggestedPrice"])
             rows.append(
                 {
                     "quantity": q,
@@ -687,10 +690,11 @@ class KdFactory:
                     "sheetsPerUnit": round(unit_sheet, 4),
                     "utilizationRatio": nest.get("utilizationRatio"),
                     "trueWasteRatio": nest.get("trueWasteRatio"),
-                    "unitLandedCost": round(landed["unitLandedCost"] / q, 2) if q else landed["unitLandedCost"],
+                    "unitLandedCost": round(unit_cost, 2),
+                    "source": "ESTIMATED",
                     "packCost": pack_cost,
                     "logistics": ship,
-                    "grossMargin": landed["grossMargin"],
+                    "grossMargin": round((price - unit_cost) / price, 4) if price > 0 else 0,
                 }
             )
         return rows
@@ -903,7 +907,7 @@ class KdFactory:
         if not record:
             raise KeyError(product_id)
         spec_tid = (record.get("spec") or {}).get("tenantId")
-        if spec_tid is not None and self._normalize_tenant(spec_tid) != self._normalize_tenant(tenant_id):
+        if not spec_tid or self._normalize_tenant(spec_tid) != self._normalize_tenant(tenant_id):
             raise PermissionError("tenant isolation: ecommerce_assets")
         hero = self.platform.render_parametric(product_id, tenant_id=tenant_id)
         explode = self.platform.render_parametric(product_id, tenant_id=tenant_id, explode=True)
