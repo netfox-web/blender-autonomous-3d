@@ -450,6 +450,47 @@ def test_replay_while_pending_io_failure_is_retryable_not_success(
     assert len(events) == 1
 
 
+@pytest.mark.parametrize(
+    "action,body,id_field,target_state",
+    [
+        ("defects", {"code": "DEF_SIZE", "disposition": "SCRAP", "confirm": True, "idempotencyKey": "journal-scrap"}, "defectId", "REJECTED"),
+        ("qc", {"stage": "IN_PROCESS", "checkId": "HOLE_DIA", "measured": 20, "source": "MANUAL", "idempotencyKey": "journal-check"}, "qcId", "QC_HOLD"),
+    ],
+)
+def test_first_journal_write_failure_is_retryable_with_same_idempotency_key(
+    platform: Any, action: str, body: dict[str, Any], id_field: str, target_state: str
+) -> None:
+    _, wo = _seed_release_receipt_and_wo(platform)
+    wid = wo["workOrderId"]
+    path = f"/api/pilot/work-orders/{wid}/{action}"
+    client = TestClient(create_app(platform))
+    state_before = platform.pilot.workorders.get(wid)["state"]
+    assert state_before != target_state
+
+    platform.pilot.journal._fail_next = True
+    first = client.post(path, headers=HEADERS, json=body)
+    assert first.status_code == 503, first.text
+    assert first.headers.get("Retry-After")
+    assert len(platform.pilot.qc.pending) == 1
+    op_id = next(iter(platform.pilot.qc.pending))
+
+    replay = client.post(path, headers=HEADERS, json=body)
+    assert replay.status_code == 200, replay.text
+    assert replay.json()[id_field] == op_id
+    assert platform.pilot.workorders.get(wid)["state"] == target_state
+    assert not platform.pilot.qc.pending
+
+    again = client.post(path, headers=HEADERS, json=body)
+    assert again.status_code == 200 and again.json()[id_field] == op_id
+
+    reloaded = type(platform)(root=platform.root, mock_blender=True)
+    assert not reloaded.pilot.qc.pending
+    rows = reloaded.pilot.qc.defects if action == "defects" else reloaded.pilot.qc.checks
+    assert [r[id_field] for r in rows.values() if r["workOrderId"] == wid] == [op_id]
+    events = [e for e in reloaded.pilot.journal.list(TENANT) if e.get("aggregateId") == op_id]
+    assert len(events) == 1
+
+
 def test_recover_pending_missing_work_order_isolates_without_blocking_qc(platform: Any) -> None:
     from fox3d.ids import new_id
 
