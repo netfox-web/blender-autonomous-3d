@@ -5,6 +5,7 @@
   var DEFAULT_TENANT = 'sonaqueen-home';
   var idSeq = 0;
   var loadSeq = 0;
+  var lotDetailSeq = 0;
   var state = {
     materials: null,
     remnants: null,
@@ -391,6 +392,8 @@
 
   function loadLotDetail(lot) {
     if (!lot || !lot.lotId) return Promise.resolve();
+    lotDetailSeq += 1;
+    var seq = lotDetailSeq;
     state.selectedLot = lot;
     var detail = $('mt-lot-detail');
     if (detail) detail.hidden = false;
@@ -411,6 +414,9 @@
     }
     return api('/api/materials/lots/' + encodeURIComponent(lot.lotId))
       .then(function (r) {
+        if (seq !== lotDetailSeq) {
+          return r.data;
+        }
         state.lotDetail = r.data;
         if (state.selectedLot && state.selectedLot.lotId === lot.lotId) {
           renderLotDetail(r.data);
@@ -418,6 +424,9 @@
         return r.data;
       })
       .catch(function (e) {
+        if (seq !== lotDetailSeq) {
+          return;
+        }
         if (body) {
           body.textContent = '';
           body.appendChild(el('p', { 'class': 'mt-empty' }, '明細載入失敗：' + errorDetail(e)));
@@ -1268,7 +1277,7 @@
         state.quarantineSubmitting = false;
         setLocked(fields, false);
         if (okBtn) okBtn.disabled = false;
-        if (state.selectedLot) {
+        if (state.lotDetail) {
           renderLotDetail(state.lotDetail);
         }
       });
