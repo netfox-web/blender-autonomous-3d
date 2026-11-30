@@ -610,3 +610,61 @@ def test_runner_content_factory_adversarial_matrix(tmp_path: Path):
     execute_negative("55_missing_dim_front_derivation_lineage", case_55)
 
 
+def test_recipe_schema_rejects_missing_and_extra_fields_even_if_rehashed():
+    from fox3d.ids import stable_hash
+
+    base = canonical_commerce_recipes()["HERO_45"]
+    for field, failure in (("cameraId", "missing_content_view_recipe_fields"),
+                           ("extra", "unexpected_content_view_recipe_fields")):
+        recipe = copy.deepcopy(base)
+        if field == "extra":
+            recipe[field] = "unexpected"
+        else:
+            del recipe[field]
+        recipe["contentViewRecipeHash"] = stable_hash({k: v for k, v in recipe.items() if k != "contentViewRecipeHash"})
+        assert failure in validate_strict_content_view_recipe(recipe)
+
+
+def test_authority_identity_and_mock_mismatches():
+    from fox3d.content_factory import validate_product_truth_acceptance_authority
+
+    authority = {"acceptanceGenerationId": "generation", "renderPackId": "pack", "evidenceCodeCommit": "commit",
+                 "tenantId": "tenant", "skuId": "sku", "productVersion": 1, "engineeringHash": "eng",
+                 "placementHash": "placement", "finalUvHash": "uv", "productMaskSha256": "prod",
+                 "artworkMaskSha256": "art", "usedMock": False, "label": "REAL_LOGIC", "workingTreeClean": True}
+    kwargs = {"expected_tenant_id": "tenant", "expected_commit": "commit", "require_real": True}
+    assert validate_product_truth_acceptance_authority(authority, **kwargs) == []
+    for field, value, failure in (("tenantId", "other", "product_truth_tenant_mismatch"),
+                                  ("evidenceCodeCommit", "other", "product_truth_code_commit_mismatch"),
+                                  ("usedMock", True, "product_truth_authority_not_real")):
+        altered = {**authority, field: value}
+        assert any(f.startswith(failure) for f in validate_product_truth_acceptance_authority(altered, **kwargs))
+
+
+def test_camera_recipe_hash_deterministic_and_sensitive():
+    from fox3d.content_factory import compute_camera_recipe_hash
+
+    args = dict(camera_id="hero", location=[1., 2., 3.], look_at=[0., 0., 0.], focal_length_mm=85.)
+    first = compute_camera_recipe_hash(**args)
+    assert first == compute_camera_recipe_hash(**args)
+    assert first == compute_camera_recipe_hash(**{**args, "location": (1., 2., 3.)})
+    assert first != compute_camera_recipe_hash(**{**args, "focal_length_mm": 50.})
+
+
+def test_qa_rejects_missing_and_duplicate_views(plat):
+    from fox3d.content_factory import qa_commerce_pack
+
+    result = run_product_content_scenario(plat, tenant_id="pt-a", evidence_code_commit="test-commit")
+    pack = result["contentPack"]
+    # Reuse the scenario's inputs to isolate the view-set gate; other failures do not mask it.
+    upstream = {"tenantId": pack["tenantId"], "productId": pack["skuId"], "version": pack["productVersion"],
+                "engineeringHash": pack["engineeringHash"], "renderPackId": pack["sourceRenderPackId"]}
+    for mode in ("missing", "duplicate"):
+        altered = copy.deepcopy(pack)
+        if mode == "missing":
+            del altered["views"]["FRONT_OPEN"]
+        else:
+            altered["views"]["FRONT_OPEN"]["viewRole"] = altered["views"]["HERO_45"]["viewRole"]
+        qa = qa_commerce_pack(altered, {}, upstream, plat, product_truth_authority=result["productTruthAuthority"])
+        assert qa["ok"] is False
+        assert any(mode in failure for failure in qa["failures"])

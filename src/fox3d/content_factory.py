@@ -120,6 +120,17 @@ def validate_strict_content_view_recipe(rec: Any) -> list[str]:
     if not isinstance(rec, dict):
         return ["content_view_recipe_not_dict"]
 
+    required_fields = {
+        "viewRole", "cameraId", "cameraRecipeHash", "sceneRecipeHash", "productState",
+        "articulationAngleDeg", "studioPreset", "lightingPreset", "width", "height",
+        "aspectRatio", "safeMargin", "artworkVisible", "camera", "scene", "recipeVersion",
+        "contentViewRecipeHash",
+    }
+    if required_fields - rec.keys():
+        failures.append("missing_content_view_recipe_fields")
+    if rec.keys() - required_fields:
+        failures.append("unexpected_content_view_recipe_fields")
+
     role = rec.get("viewRole")
     if not role or not isinstance(role, str) or role not in REQUIRED_COMMERCE_VIEW_ROLES:
         failures.append("invalid_or_missing_view_role")

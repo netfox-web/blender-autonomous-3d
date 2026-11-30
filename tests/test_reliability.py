@@ -561,3 +561,22 @@ def _wo(platform, *, tenant, kind="OPEN_SHELF"):
     rel = platform.pilot.open_release(product, tenant_id=tenant, family="KD_FURNITURE")
     wo = platform.pilot.workorders.create(tenant_id=tenant, release=rel, quantity=1, actor="ops")
     return wo, rel, platform.pilot.workorders
+
+
+def test_reliability_small_run_inventory_invariants(platform):
+    tenant = "small-reliability"
+    result = platform.pilot.reliability.run(tenant_id=tenant, n_orders=5)
+    assert result["workOrderCount"] == 5
+    assert result["receiptIdempotent"] and result["quarantineBlocked"]
+    assert result["noOversell"] and result["materialConserved"]
+    assert result["label"] == "FIXTURE" and result["liveFactoryExecutionReady"] is False
+    lots = platform.lots.list(tenant_id=tenant)
+    initial = [lot for lot in lots if lot.get("supplierLot") == "LOT-REL-1"]
+    assert len(initial) == 1
+    quantities = platform.lots.quantities(initial[0]["lotId"], tenant_id=tenant)
+    assert quantities["available"] + quantities["reserved"] + quantities["consumed"] == 800
+    quarantined = [lot for lot in lots if lot.get("supplierLot") == "Q1"]
+    assert len(quarantined) == 1
+    q = platform.lots.quantities(quarantined[0]["lotId"], tenant_id=tenant)
+    assert q["reserved"] == 0 and q["consumed"] == 0 and q["conserved"]
+    assert all(platform.lots.quantities(lot["lotId"], tenant_id=tenant)["conserved"] for lot in lots)

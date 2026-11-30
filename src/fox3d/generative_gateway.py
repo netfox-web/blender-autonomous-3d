@@ -59,6 +59,9 @@ def validate_generative_result(result: dict[str, Any], *, pack: dict[str, Any]) 
         failures.append("fixture_live_provider")
     if result.get("mutatedProductTruth") is True:
         failures.append("product_truth_mutated")
+    for field in ("engineeringHash", "artworkHash", "placementHash", "cameraRecipeHash"):
+        if pack.get(field) is not None and result.get(field) != pack[field]:
+            failures.append(f"{field}_mismatch")
     if pack.get("engineeringHash") and result.get("productTruthEngineeringHash") not in {None, pack.get("engineeringHash")}:
         failures.append("product_truth_mutated")
     return failures
@@ -195,6 +198,7 @@ class GenerativeRenderGateway:
             "generativeRenderGatewayLogicReady": True,
             "mutatedProductTruth": False,
             "productTruthEngineeringHash": pack.get("engineeringHash"),
+            **{field: pack.get(field) for field in ("engineeringHash", "artworkHash", "placementHash", "cameraRecipeHash")},
             "truthLabel": "FIXTURE/MOCK",
             "generatedAt": utcnow().isoformat(),
             "routing": routing,
