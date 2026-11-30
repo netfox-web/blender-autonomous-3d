@@ -177,3 +177,11 @@ def test_kd_catalog_costs_labelled_as_estimates() -> None:
     assert "String(row.landedCost)" not in js and "String(row.suggestedPrice)" not in js
     html = (PAGES / "kd.html").read_text(encoding="utf-8")
     assert "<th>到岸成本（估算）</th><th>建議售價（估算）</th>" in html
+
+
+def test_kd_production_panel_script(client: TestClient) -> None:
+    assert '/admin/pages/assets/kd-production.js' in client.get('/admin/kd').text
+    script = client.get('/admin/pages/assets/kd-production.js')
+    assert script.status_code == 200
+    assert '生產規劃' in script.text
+    assert 'textContent' in script.text and 'innerHTML' not in script.text

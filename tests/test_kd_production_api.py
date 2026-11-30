@@ -85,3 +85,19 @@ def test_mock_assets_are_labelled(platform):
     assert response.status_code == 200
     assert response.json()['renderLabel'] == 'MOCK'
     assert response.json()['ar']['label'] == 'PARTIAL'
+
+
+def test_batch_quantity_boundaries(platform):
+    client = TestClient(create_app(platform))
+    h = {'X-Tenant-Id': 'tenant-a'}
+    cid = platform.kd.build_sku(tenant_id='tenant-a', kind='DESK_RISER')['productId']
+    for qty in (0, 501, True, 1.5, '2', None):
+        response = client.post('/api/kd/production-batches', headers=h, json={
+            'items': [{'skuId': cid, 'qty': qty}], 'idempotencyKey': 'invalid',
+        })
+        assert response.status_code == 422
+        assert 'Traceback' not in response.text
+    response = client.post('/api/kd/production-batches', headers=h, json={
+        'items': [{'skuId': cid, 'qty': 300}, {'skuId': cid, 'qty': 201}], 'idempotencyKey': 'too-many',
+    })
+    assert response.status_code == 422
