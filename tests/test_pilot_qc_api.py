@@ -348,8 +348,9 @@ def test_stale_pending_after_workorder_persist_failure_unblocks_qc(platform: Any
         real_persist()
 
     monkeypatch.setattr(platform.pilot.workorders, "persist", persist_with_failure)
-    with pytest.raises(OSError, match="simulated transient workorder persist lock"):
-        client.post(path_stuck + "/defects", headers=HEADERS, json=defect)
+    first = client.post(path_stuck + "/defects", headers=HEADERS, json=defect)
+    assert first.status_code == 503, first.text
+    assert first.headers.get("Retry-After")
     assert platform.pilot.qc.pending
     stuck_defect_id = next(iter(platform.pilot.qc.pending))
     monkeypatch.setattr(platform.pilot.workorders, "persist", real_persist)
@@ -410,8 +411,9 @@ def test_replay_while_pending_io_failure_is_retryable_not_success(
     assert state_before != target_state
     fault = _fail_persist_while(platform, monkeypatch, wid, target_state)
 
-    with pytest.raises(OSError, match="persistent workorder disk failure"):
-        client.post(path, headers=HEADERS, json=body)
+    first = client.post(path, headers=HEADERS, json=body)
+    assert first.status_code == 503, first.text
+    assert first.headers.get("Retry-After")
     assert len(platform.pilot.qc.pending) == 1
     op_id = next(iter(platform.pilot.qc.pending))
 
@@ -448,6 +450,101 @@ def test_replay_while_pending_io_failure_is_retryable_not_success(
     assert len(events) == 1
 
 
+@pytest.mark.parametrize(
+    "action,body,id_field,target_state",
+    [
+        ("defects", {"code": "DEF_SIZE", "disposition": "SCRAP", "confirm": True, "idempotencyKey": "journal-scrap"}, "defectId", "REJECTED"),
+        ("qc", {"stage": "IN_PROCESS", "checkId": "HOLE_DIA", "measured": 20, "source": "MANUAL", "idempotencyKey": "journal-check"}, "qcId", "QC_HOLD"),
+    ],
+)
+def test_first_journal_write_failure_is_retryable_with_same_idempotency_key(
+    platform: Any, action: str, body: dict[str, Any], id_field: str, target_state: str
+) -> None:
+    _, wo = _seed_release_receipt_and_wo(platform)
+    wid = wo["workOrderId"]
+    path = f"/api/pilot/work-orders/{wid}/{action}"
+    client = TestClient(create_app(platform))
+    state_before = platform.pilot.workorders.get(wid)["state"]
+    assert state_before != target_state
+
+    platform.pilot.journal._fail_next = True
+    first = client.post(path, headers=HEADERS, json=body)
+    assert first.status_code == 503, first.text
+    assert first.headers.get("Retry-After")
+    assert len(platform.pilot.qc.pending) == 1
+    op_id = next(iter(platform.pilot.qc.pending))
+
+    replay = client.post(path, headers=HEADERS, json=body)
+    assert replay.status_code == 200, replay.text
+    assert replay.json()[id_field] == op_id
+    assert platform.pilot.workorders.get(wid)["state"] == target_state
+    assert not platform.pilot.qc.pending
+
+    again = client.post(path, headers=HEADERS, json=body)
+    assert again.status_code == 200 and again.json()[id_field] == op_id
+
+    reloaded = type(platform)(root=platform.root, mock_blender=True)
+    assert not reloaded.pilot.qc.pending
+    rows = reloaded.pilot.qc.defects if action == "defects" else reloaded.pilot.qc.checks
+    assert [r[id_field] for r in rows.values() if r["workOrderId"] == wid] == [op_id]
+    events = [e for e in reloaded.pilot.journal.list(TENANT) if e.get("aggregateId") == op_id]
+    assert len(events) == 1
+
+
+def test_recover_pending_missing_work_order_isolates_without_blocking_qc(platform: Any) -> None:
+    from fox3d.ids import new_id
+
+    client = TestClient(create_app(platform))
+    _, wo_good = _seed_release_receipt_and_wo(platform)
+    _, wo_orphan = _seed_release_receipt_and_wo(platform)
+    orphan_id = wo_orphan["workOrderId"]
+    qc = platform.pilot.qc
+    orphan_qc_id = new_id()
+    rec = {
+        "qcId": orphan_qc_id,
+        "tenantId": TENANT,
+        "workOrderId": orphan_id,
+        "stage": "IN_PROCESS",
+        "checkId": "HOLE_DIA",
+        "measured": 8.0,
+        "nominal": 8.0,
+        "tol": 0.5,
+        "unit": "mm",
+        "ok": True,
+        "result": "PASS",
+        "operator": "qc",
+    }
+    event = dict(
+        event_type="qc.record",
+        tenant_id=TENANT,
+        aggregate_type="QC",
+        aggregate_id=orphan_qc_id,
+        actor="qc",
+        payload={"result": "PASS", "stage": "IN_PROCESS", "workOrderId": orphan_id, "checkId": "HOLE_DIA"},
+        release_hash=wo_orphan.get("releaseHash"),
+        semantic_key=f"{TENANT}::qc::{orphan_id}::IN_PROCESS::HOLE_DIA::{orphan_qc_id}",
+    )
+    qc.checks[orphan_qc_id] = rec
+    qc.pending[orphan_qc_id] = {"kind": "check", "record": rec, "event": event}
+    qc.persist()
+    del platform.pilot.workorders.orders[orphan_id]
+    platform.pilot.workorders.persist()
+
+    path_good = f"/api/pilot/work-orders/{wo_good['workOrderId']}/qc"
+    ok = client.post(
+        path_good,
+        headers=HEADERS,
+        json={"stage": "IN_PROCESS", "checkId": "HOLE_DIA", "measured": 8, "source": "MANUAL", "idempotencyKey": "after-orphan"},
+    )
+    assert ok.status_code == 200, ok.text
+    assert orphan_qc_id not in qc.pending
+    audit = qc.checks[orphan_qc_id].get("audit") or []
+    assert any(
+        row.get("action") == "recover_pending_skip" and "missing work order" in str(row.get("reason") or "")
+        for row in audit
+    )
+
+
 def test_completing_failure_does_not_stop_other_pending_recovery(platform: Any, monkeypatch: Any) -> None:
     _, wo_a = _seed_release_receipt_and_wo(platform)
     _, wo_b = _seed_release_receipt_and_wo(platform)
@@ -455,11 +552,11 @@ def test_completing_failure_does_not_stop_other_pending_recovery(platform: Any, 
     fault_a = _fail_persist_while(platform, monkeypatch, wo_a["workOrderId"], "REJECTED")
     fault_b = _fail_persist_while(platform, monkeypatch, wo_b["workOrderId"], "REJECTED")
     scrap = {"code": "DEF_SIZE", "disposition": "SCRAP", "confirm": True}
-    with pytest.raises(OSError):
-        client.post(f"/api/pilot/work-orders/{wo_a['workOrderId']}/defects", headers=HEADERS, json={**scrap, "idempotencyKey": "a"})
+    first_a = client.post(f"/api/pilot/work-orders/{wo_a['workOrderId']}/defects", headers=HEADERS, json={**scrap, "idempotencyKey": "a"})
+    assert first_a.status_code == 503 and first_a.headers.get("Retry-After")
     op_a = next(iter(platform.pilot.qc.pending))
-    with pytest.raises(OSError):
-        client.post(f"/api/pilot/work-orders/{wo_b['workOrderId']}/defects", headers=HEADERS, json={**scrap, "idempotencyKey": "b"})
+    first_b = client.post(f"/api/pilot/work-orders/{wo_b['workOrderId']}/defects", headers=HEADERS, json={**scrap, "idempotencyKey": "b"})
+    assert first_b.status_code == 503 and first_b.headers.get("Retry-After")
     op_b = next(k for k in platform.pilot.qc.pending if k != op_a)
     assert list(platform.pilot.qc.pending) == [op_a, op_b]
     fault_b["active"] = False

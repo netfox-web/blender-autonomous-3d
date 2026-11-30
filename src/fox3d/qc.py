@@ -136,11 +136,7 @@ class QcService:
         else:
             wo.pop("qcAppliedOperations", None)
 
-    def _record_pending_skip(self, wo: dict[str, Any], operation_id: str, rec: dict[str, Any], kind: str, reason: str) -> None:
-        applied = wo.setdefault("qcAppliedOperations", [])
-        marker = self._pending_skip_marker(operation_id)
-        if marker not in applied and operation_id not in applied:
-            applied.append(marker)
+    def _append_pending_skip_audit(self, rec: dict[str, Any], kind: str, reason: str) -> None:
         audit_entry = {"actor": "system", "action": "recover_pending_skip", "reason": reason, "at": _now()}
         if kind == "defect":
             rec.setdefault("audit", []).append({**audit_entry, "disposition": rec.get("disposition")})
@@ -149,6 +145,30 @@ class QcService:
         store = self.checks if kind == "check" else self.defects
         store_key = rec["qcId" if kind == "check" else "defectId"]
         store[store_key] = rec
+
+    def _record_pending_skip(self, wo: dict[str, Any], operation_id: str, rec: dict[str, Any], kind: str, reason: str) -> None:
+        applied = wo.setdefault("qcAppliedOperations", [])
+        marker = self._pending_skip_marker(operation_id)
+        if marker not in applied and operation_id not in applied:
+            applied.append(marker)
+        self._append_pending_skip_audit(rec, kind, reason)
+
+    def _drop_orphaned_pending(self, operation_id: str, op: dict[str, Any], rec: dict[str, Any], kind: str, reason: str) -> bool:
+        """Isolate pending with no work-order row: audit, emit, clear pending; return True if dropped."""
+        logger.warning("recover_pending: %s for %s", reason, operation_id)
+        self._append_pending_skip_audit(rec, kind, reason)
+        try:
+            emit(self, **op["event"])
+        except Exception as exc:
+            logger.warning("recover_pending: emit failed for %s: %s", operation_id, exc)
+            return False
+        del self.pending[operation_id]
+        try:
+            self.persist()
+        except Exception as exc:
+            self.pending[operation_id] = op
+            logger.warning("recover_pending: qc persist failed for %s: %s", operation_id, exc)
+        return True
 
     def is_pending(self, operation_id: str) -> bool:
         """True while the operation's work-order, event or QC commit is unfinished."""
@@ -166,7 +186,13 @@ class QcService:
             kind = str(op["kind"])
             stalled = False
             if self.workorders is not None:
-                wo = self.workorders.get(rec["workOrderId"])
+                try:
+                    wo = self.workorders.get(rec["workOrderId"])
+                except KeyError:
+                    if self._drop_orphaned_pending(operation_id, op, rec, kind, "missing work order"):
+                        continue
+                    else:
+                        continue
                 if wo.get("tenantId") != rec["tenantId"]:
                     logger.warning("recover_pending: tenant mismatch for %s", operation_id)
                     try:
@@ -214,7 +240,13 @@ class QcService:
                 logger.warning("recover_pending: emit failed for %s: %s", operation_id, exc)
                 continue
             if self.workorders is not None:
-                wo_done = self.workorders.get(rec["workOrderId"])
+                try:
+                    wo_done = self.workorders.get(rec["workOrderId"])
+                except KeyError:
+                    if self._drop_orphaned_pending(operation_id, op, rec, kind, "missing work order"):
+                        continue
+                    else:
+                        continue
                 if wo_done.get("tenantId") == rec["tenantId"]:
                     self._release_qc_applied_marker(wo_done, operation_id)
                     try:

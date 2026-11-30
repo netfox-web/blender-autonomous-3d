@@ -7,6 +7,7 @@ from typing import Any
 from fastapi import APIRouter, Body, Header, HTTPException
 
 from fox3d.ids import stable_hash
+from fox3d.journal import JournalCommitError, SemanticKeyConflictError
 from fox3d.operator import require_confirm
 from fox3d.pilot_packing_api import (
     _require_body_dict, _require_finite_number, _require_idempotency_key,
@@ -20,6 +21,19 @@ _QC_OPEN_STATES_REJECTED = frozenset({"DRAFT", "RELEASED_FOR_MANUAL_EXECUTION"})
 
 
 _PENDING_RETRY_AFTER_SECONDS = "5"
+
+
+def _raise_retry_if_qc_durability_blocked(exc: BaseException) -> None:
+    """Map unfinished QC snapshot recovery failures to a retryable HTTP response."""
+    if isinstance(exc, SemanticKeyConflictError):
+        raise HTTPException(409, "idempotency conflict") from exc
+    if isinstance(exc, (OSError, JournalCommitError)):
+        raise HTTPException(
+            503,
+            "先前的同一請求尚未完成寫入，請稍後以相同 idempotencyKey 重試",
+            headers={"Retry-After": _PENDING_RETRY_AFTER_SECONDS},
+        ) from exc
+    raise exc
 
 
 def _require_operation_completed(pilot: Any, operation_id: str) -> None:
@@ -146,6 +160,8 @@ def pilot_qc_router(provider: Callable[[], Any]) -> APIRouter:
                 )
             except PermissionError as exc:
                 raise HTTPException(409, str(exc)) from exc
+            except (OSError, JournalCommitError) as exc:
+                _raise_retry_if_qc_durability_blocked(exc)
             return dict(rec)
 
     @router.post("/api/pilot/work-orders/{work_order_id}/qc/release-hold")
@@ -220,6 +236,8 @@ def pilot_qc_router(provider: Callable[[], Any]) -> APIRouter:
                 rec = pilot.qc.defect(tenant_id=tid, work_order_id=work_order_id, code=code, disposition=disposition, actor=str(body.get("actor") or "qc"), note=str(body.get("note") or ""), idem_entry=(store_key, signature))
             except PermissionError as exc:
                 raise HTTPException(409, "工單狀態不允許此處置") from exc
+            except (OSError, JournalCommitError) as exc:
+                _raise_retry_if_qc_durability_blocked(exc)
             return dict(rec)
 
     return router
