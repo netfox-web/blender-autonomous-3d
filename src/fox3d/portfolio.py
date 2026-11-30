@@ -227,7 +227,9 @@ class PortfolioError(PermissionError):
 
 
 def merge_ranking_policy(policy: dict[str, Any] | None) -> dict[str, Any]:
-    pol = dict(DEFAULT_RANKING_POLICY if policy is None else {**DEFAULT_RANKING_POLICY, **policy})
+    pol = dict(DEFAULT_RANKING_POLICY)
+    if policy is not None and "weights" in policy:
+        pol["weights"] = policy["weights"]
     weights = pol.get("weights")
     if not isinstance(weights, dict):
         raise PortfolioError("NEEDS_INPUT", "policy.weights 須為物件")
@@ -243,15 +245,19 @@ def merge_ranking_policy(policy: dict[str, Any] | None) -> dict[str, Any]:
             raise PortfolioError("NEEDS_INPUT", f"policy.weights.{key} 超出範圍") from None
         if not math.isfinite(as_float):
             raise PortfolioError("NEEDS_INPUT", f"policy.weights.{key} 須為有限數字")
+        if not 0 <= as_float <= 1:
+            raise PortfolioError("NEEDS_INPUT", f"policy.weights.{key} 須介於 0 與 1 之間")
+    if not any(value > 0 for value in weights.values()):
+        raise PortfolioError("NEEDS_INPUT", "policy.weights 至少需要一個大於 0 的權重")
+    pol["weights"] = dict(weights)
     return pol
 
 
 def _require_finite_score(breakdown: dict[str, Any], total: float | None) -> None:
     """Refuse a policy whose weighted terms or total overflow to inf/NaN.
 
-    Finite weights such as 1e308 pass ``merge_ranking_policy`` but their products
-    or sum can overflow; such scores cannot be ordered and would persist as
-    non-standard JSON (``Infinity``), so the ranking is rejected before any
+    Non-finite score inputs or arithmetic can produce scores that cannot be
+    ordered and would persist as non-standard JSON (``Infinity``), so the ranking is rejected before any
     candidate state changes or the store is written.
     """
     for key, item in breakdown.items():

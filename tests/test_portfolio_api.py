@@ -241,6 +241,10 @@ def _ranking_setup(client: TestClient) -> str:
     [
         ({"policy": {"weights": None}}, "policy.weights"),
         ({"policy": {"weights": []}}, "policy.weights"),
+        ({"policy": {"weights": {}}}, "至少需要一個"),
+        ({"policy": {"weights": {"utilization": 0}}}, "至少需要一個"),
+        ({"policy": {"weights": {"utilization": -5}}}, "介於 0 與 1"),
+        ({"policy": {"weights": {"utilization": 1.01}}}, "介於 0 與 1"),
         ({"policy": {"weights": {"bogus": 1}}}, "未知欄位"),
         ({"policy": {"weights": {"utilization": "heavy"}}}, "utilization"),
         ({"policy": {"weights": {"utilization": True}}}, "utilization"),
@@ -296,7 +300,7 @@ def test_ranking_non_finite_or_overflowing_weight_returns_422(
 
 
 @pytest.mark.parametrize("weight", [1e308, -1e308], ids=["pos-1e308", "neg-1e308"])
-def test_ranking_finite_weights_whose_sum_overflows_returns_422(
+def test_ranking_out_of_range_weights_leave_state_unchanged(
     client: TestClient,
     platform,  # noqa: ANN001
     weight: float,
@@ -316,7 +320,7 @@ def test_ranking_finite_weights_whose_sum_overflows_returns_422(
     res = client.post(f"/api/portfolio/intents/{pid}/rankings", headers=_h(), json={"policy": {"weights": weights}})
 
     assert res.status_code == 422
-    assert "溢位" in res.json()["detail"]
+    assert "介於 0 與 1" in res.json()["detail"]
     assert "OverflowError" not in res.text
     assert platform.portfolio.rankings == rankings_before
     assert {cid: rec["state"] for cid, rec in platform.portfolio.candidates.items()} == states_before
@@ -340,6 +344,31 @@ def test_ranking_valid_custom_weights_succeeds(client: TestClient) -> None:
     body = res.json()
     assert body.get("top10")
     assert body.get("rankingId")
+
+
+def test_ranking_policy_uses_server_metadata_and_persists_allowed_weights(client: TestClient, platform) -> None:  # noqa: ANN001
+    pid = _ranking_setup(client)
+    weights = {"utilization": 1, "landedCost": 0}
+    policy = {
+        "weights": weights,
+        "version": 999,
+        "demandMayInfluence": True,
+        "demandLabel": "REAL",
+        "truthLabel": "REAL",
+        "extra": "injected",
+        "rankingPolicyHash": "injected",
+    }
+    res = client.post(f"/api/portfolio/intents/{pid}/rankings", headers=_h(), json={"policy": policy})
+    assert res.status_code == 200
+    result = res.json()
+    stored = platform.portfolio.rankings[result["rankingId"]]["policy"]
+    expected = {**DEFAULT_RANKING_POLICY, "weights": weights}
+    for key, value in expected.items():
+        assert result["policy"][key] == stored[key] == value
+    assert "extra" not in stored and "extra" not in result["policy"]
+    assert stored["rankingPolicyHash"] != "injected"
+    platform.portfolio.load()
+    assert platform.portfolio.rankings[result["rankingId"]]["policy"] == stored
 
 
 def test_scenario_via_factory_matches_http(client: TestClient, tmp_path) -> None:
