@@ -1,12 +1,13 @@
 'use strict';
 (() => {
-  const $=id=>document.getElementById(id),tenant='sonaqueen-home',base='/api/product-models';
+  const $=id=>document.getElementById(id),base='/api/product-models';
+  const tenant=()=>{const v=($('tenant')&&$('tenant').value||'').trim();if(v)return v;try{const s=(window.localStorage&&window.localStorage.getItem('fox3d.tenant')||'').trim();if(s)return s;}catch{}return 'sonaqueen-home';};
   let master=null,assets=[],epoch=0,dirty=true,masterDirty=false,busy=false,task=null,seen='';
   // API values are only ever placed via DOM nodes / textContent, never parsed as HTML.
   const h=(tag,props={},...kids)=>{const e=document.createElement(tag);for(const [k,v] of Object.entries(props)){if(k==='dataset')Object.assign(e.dataset,v);else e[k]=v;}e.append(...kids);return e;};
   const option=(text,value)=>new Option(String(text),String(value));
-  const preview=(assetId,page)=>`/api/print-workspace/assets/${encodeURIComponent(assetId)}/preview?`+new URLSearchParams({workspace:tenant,page:String(page)});
-  async function api(path,options={}){const r=await fetch(base+path,{...options,headers:{'Content-Type':'application/json','X-Tenant-Id':tenant}});const d=await r.json();if(!r.ok)throw new Error(Array.isArray(d.detail)?d.detail.map(x=>x.msg).join('；'):d.detail||'操作失敗');return d;}
+  const preview=(assetId,page)=>`/api/print-workspace/assets/${encodeURIComponent(assetId)}/preview?`+new URLSearchParams({workspace:tenant(),page:String(page)});
+  async function api(path,options={}){let r;try{r=await fetch(base+path,{...options,headers:{'Content-Type':'application/json','X-Tenant-Id':tenant()}});}catch{throw new Error('網路連線失敗，請確認服務狀態後再試');}let d=null;try{d=await r.json();}catch{d=null;}if(!r.ok)throw new Error(d&&(Array.isArray(d.detail)?d.detail.map(x=>x.msg).join('；'):d.detail)||'操作失敗');if(d===null)throw new Error('伺服器回應格式無效');return d;}
   function message(s){$('composition-state').textContent=s;}
   function clear(){for(const id of ['composition-beauty','composition-front'])$(id).hidden=true;$('composition-downloads').replaceChildren();$('composition-identity').textContent='';}
   function buttons(){$('compose').disabled=!master?.readiness.previewReady||masterDirty||busy||!!task||!$('composition-accept').checked;$('composition-cancel').disabled=!task||busy;}
@@ -38,7 +39,7 @@
     if(reset){const a=await fetchAllPages('/assets');if(token!==epoch)return;assets=a.items||[];fields(s);dirty=false;}
     task=['queued','running'].includes(s.state)?s.taskId:null;buttons();
     if(!dirty)message(s.error|| (s.stale?'母版已修改，需重新生成。':task?'Blender 正在生成套圖／情境預覽…':s.generated?'套圖／情境預覽完成。':'尚未生成套圖；可先不選圖稿查看母版場景。'));
-    if(s.generated&&!s.stale&&!dirty&&!masterDirty){const url=name=>`${base}/${encodeURIComponent(id)}/composition/files/${encodeURIComponent(name)}?`+new URLSearchParams({workspace:tenant,generation:s.generationId});
+    if(s.generated&&!s.stale&&!dirty&&!masterDirty){const url=name=>`${base}/${encodeURIComponent(id)}/composition/files/${encodeURIComponent(name)}?`+new URLSearchParams({workspace:tenant(),generation:s.generationId});
       $('composition-beauty').src=url('beauty.png');$('composition-beauty').hidden=false;$('composition-front').src=url('front-closed.png');$('composition-front').hidden=false;
       $('composition-downloads').replaceChildren(...Object.entries({'beauty.png':'下載情境圖','front-closed.png':'下載正面核對圖','model.glb':'下載 GLB 模型','model.blend':'下載 Blender 母版','geometry.json':'下載尺寸紀錄'}).map(([n,l])=>h('a',{href:url(n),download:'',textContent:l})));
       $('composition-identity').textContent=`母版第 ${s.manifest.sourceRevision} 版 · ${s.scenes[s.manifest.scene]} · ${s.manifest.draft.view==='LEFT'?'左前方':s.manifest.draft.view==='FRONT'?'正前方':'右前方'} · 結構識別 ${s.manifest.spec.engineeringHash.slice(0,12)} · ${s.manifest.draft.sku}。尺寸尚待實物核對。`;

@@ -1010,9 +1010,9 @@ def test_ui_pagination_over_100_jobs_and_assets_across_pages(tmp_path: Path) -> 
           if (sel === 'select[data-page]') return this.findRec(e => e.dataset && 'page' in e.dataset);
           if (sel === 'select[data-rotation]') return this.findRec(e => e.dataset && 'rotation' in e.dataset);
           if (sel === 'img') return this.findRec(e => e.tagName === 'IMG');
-          if (sel === '.variant-sku') return {{ value: 'SKU-104' }};
-          if (sel === '.variant-art') return this._variantArt || makeEl('select');
-          if (sel === '.variant-note') return {{ value: '' }};
+          if (sel === '.variant-sku') return this.findRec(e => e.className === 'variant-sku') || {{ value: 'SKU-104' }};
+          if (sel === '.variant-art') return this.findRec(e => e.className === 'variant-art') || makeEl('select');
+          if (sel === '.variant-note') return this.findRec(e => e.className === 'variant-note') || {{ value: '' }};
           return makeEl('div');
         }},
         querySelectorAll() {{ return []; }},
@@ -1034,14 +1034,7 @@ def test_ui_pagination_over_100_jobs_and_assets_across_pages(tmp_path: Path) -> 
       querySelectorAll(sel) {{
         if (sel === '.variant-art') {{
           const v = document.getElementById('variants');
-          return v.children.map(r => {{
-            if (!r._variantArt) {{
-              const s = makeEl('select');
-              s.innerHTML = r.innerHTML;
-              r._variantArt = s;
-            }}
-            return r._variantArt;
-          }});
+          return v.children.map(r => r.findRec(e => e.className === 'variant-art')).filter(Boolean);
         }}
         return [];
       }},
@@ -1160,7 +1153,8 @@ def test_ui_pagination_over_100_jobs_and_assets_across_pages(tmp_path: Path) -> 
       await masterBtn.onclick();
       for (let i = 0; i < 60; i++) await Promise.resolve();
 
-      const variantRowHtml = document.getElementById('variants').children[0].innerHTML;
+      const variantArtSelect = document.getElementById('variants').children[0].querySelector('.variant-art');
+      const variantRowHtml = variantArtSelect.children.map(o => o.textContent).join(' | ');
       const compSurface = document.getElementById('composition-faces').children[0];
       const compArtSelect = compSurface.querySelector('select[data-art]');
       const compOptionTexts = compArtSelect.children.map(o => o.textContent);

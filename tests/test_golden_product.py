@@ -1,4 +1,6 @@
 import copy
+from pathlib import Path
+import re
 import threading
 from types import SimpleNamespace
 
@@ -232,3 +234,91 @@ def test_cancel_during_cache_return_never_publishes(tmp_path):
     with pytest.raises(ValueError,match='取消'):
         generate(plat,'t',SKUS[0],plan(SKUS[0],'FIXTURE_MASTER_V1')['draft'],cancel_flag=stop)
     assert not (folder_for(tmp_path,'t',SKUS[0])/'meta.json').exists()
+
+
+def test_golden_static_dom_and_dialog_contract():
+    static = Path(__file__).resolve().parents[1] / 'src' / 'fox3d' / 'static'
+    js = (static / 'golden-product.js').read_text(encoding='utf-8')
+    html = (static / 'golden-product.html').read_text(encoding='utf-8')
+    for sink in ('innerHTML', 'outerHTML', 'insertAdjacentHTML', 'document.write'):
+        assert sink not in js, f'golden-product.js must not use {sink}'
+    html_ids = {match.group(1) for match in re.finditer(r'\bid="([^"]+)"', html)}
+    js_ids = {match.group(1) for match in re.finditer(r"""\$\(['"]([a-zA-Z0-9_-]+)['"]\)""", js)}
+    missing = sorted(js_ids - html_ids)
+    assert not missing, f'golden-product.js references missing HTML ids: {missing}'
+    for required_id in ('tenant', 'golden-confirm-dialog'):
+        assert required_id in html_ids
+    assert "dialog.returnValue = ''" in js
+    assert 'latestDnaPayload = null' in js
+    assert 'renderBlockedDna' in js
+
+
+def test_golden_and_product_dna_cross_tenant_get_404_and_no_release_claim(tmp_path, monkeypatch):
+    from fox3d import golden_preview as gp
+    from fox3d.ids import sha256_bytes
+    from fox3d.pngutil import write_png
+    from fox3d.product_dna import FAMILY_ID
+    from fox3d.product_dna_api import product_dna_router
+
+    plat = SimpleNamespace(root=tmp_path, mock_blender=True, runtime=SimpleNamespace(available=lambda: False))
+    app = FastAPI()
+    app.include_router(golden_router(lambda: plat))
+    app.include_router(product_dna_router(lambda: plat))
+
+    alpha = {'X-Tenant-Id': 'tenant-alpha'}
+    beta = {'X-Tenant-Id': 'tenant-beta'}
+
+    # Seed a synthetic generation in tenant-alpha only and verify tenant-beta never sees it.
+    monkeypatch.setattr(gp, 'validate_outputs', lambda *args: None)
+    gid = '11111111-1111-4111-8111-111111111111'
+    alpha_gen = folder_for(tmp_path, 'tenant-alpha', SKUS[0]) / 'generations' / gid
+    alpha_gen.mkdir(parents=True)
+    g, p, o = observed_fixture()
+    _, production = materialize_package(alpha_gen, p, g)
+    atomic_json(alpha_gen / 'golden-observation.json', o)
+    atomic_json(alpha_gen / 'geometry.json', {'parts': o['parts']})
+    for name in ('beauty.png', 'front-closed.png', 'door-detail.png'):
+        write_png(alpha_gen / name, 800, 800, bytes([80, 100, 120]) * 800 * 800)
+    for name in ('model.blend', 'model.glb'):
+        (alpha_gen / name).write_bytes(b'SYNTHETIC_CONTRACT_FIXTURE')
+    files = {f.name: {'sha256': sha256_bytes(f.read_bytes()), 'sizeBytes': f.stat().st_size} for f in alpha_gen.iterdir()}
+    manifest = {
+        'sku': SKUS[0], 'version': 'FIXTURE_MASTER_V1', 'engineeringHash': g['engineeringHash'],
+        'package': p, 'spec': g['spec'], 'production': production, 'files': files, 'truth': g['truth'],
+        'jobId': 'unit-worker-job', 'manufacturing': g['manufacturing'], 'artworkTruth': 'FIXTURE',
+        'renderInfo': {'realBlender': True, 'usedMock': False},
+        'views': {'HERO_45': 'beauty.png', 'FRONT_CLOSED': 'front-closed.png', 'DOOR_DETAIL': 'door-detail.png', 'FRONT_OPEN': 'BLOCKED'},
+    }
+    atomic_json(alpha_gen / 'manifest.json', manifest)
+    meta = {
+        'generationId': gid, 'sku': SKUS[0], 'tenantId': 'tenant-alpha', 'version': 'FIXTURE_MASTER_V1',
+        'inputHash': plan(SKUS[0], 'FIXTURE_MASTER_V1')['planHash'],
+        'manifestSha256': sha256_bytes((alpha_gen / 'manifest.json').read_bytes()),
+        'renderInfo': {'realBlender': True, 'usedMock': False, 'blenderVersion': '4.2', 'device': 'CPU'},
+    }
+    atomic_json(alpha_gen / 'meta.json', meta)
+    atomic_json(alpha_gen.parent.parent / 'meta.json', meta)
+
+    with TestClient(app) as c:
+        assert c.get('/api/recipe-library/golden/UNKNOWN-SKU/plan', headers=alpha).status_code == 404
+        assert c.get('/api/recipe-library/golden/UNKNOWN-SKU/status', headers=alpha).status_code == 404
+        assert c.get(f'/api/product-dna/v1/families/unknown-family/skus/{SKUS[0]}/twin', headers=alpha).status_code == 404
+        assert c.get(f'/api/product-dna/v1/families/{FAMILY_ID}/skus/UNKNOWN-SKU/twin', headers=alpha).status_code == 404
+
+        st_alpha = c.get(f'/api/recipe-library/golden/{SKUS[0]}/status', headers=alpha, params={'version': 'FIXTURE_MASTER_V1'}).json()
+        assert st_alpha['generated'] is True
+        assert st_alpha['productionReady'] is False and st_alpha['engineeringReady'] is False
+
+        st_beta = c.get(f'/api/recipe-library/golden/{SKUS[0]}/status', headers=beta, params={'version': 'FIXTURE_MASTER_V1'}).json()
+        assert st_beta['generated'] is False
+        assert st_beta['generationId'] is None
+
+        exp_one = c.post('/api/product-dna/v1/exports', headers=alpha, json={'version': 'FIXTURE_MASTER_V1', 'seal': True})
+        exp_two = c.post('/api/product-dna/v1/exports', headers=alpha, json={'version': 'FIXTURE_MASTER_V1', 'seal': True})
+        assert exp_one.status_code == 201 and exp_two.status_code == 201
+        export_id = exp_one.json()['exportId']
+        assert exp_two.json()['exportId'] == export_id
+        assert exp_one.json()['manifest']['globalProductionReady'] is False
+
+        assert c.get(f'/api/product-dna/v1/exports/{export_id}', headers=alpha).status_code == 200
+        assert c.get(f'/api/product-dna/v1/exports/{export_id}', headers=beta).status_code == 404
