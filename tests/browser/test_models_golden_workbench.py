@@ -570,3 +570,134 @@ def test_tenant_header_propagation_and_cross_tenant_404_across_workbenches(
             )
     finally:
         context.close()
+
+
+def test_product_models_tenant_switch_clears_form_and_ignores_stale_model_get(
+    browser_instance, admin_server: dict[str, Any]
+) -> None:
+    base = admin_server["base_url"]
+    with httpx.Client(base_url=base, timeout=30.0) as client:
+        alpha = client.post(
+            "/api/product-models",
+            headers={"X-Tenant-Id": "tenant-alpha"},
+            json={"expectedRevision": 0, "draft": _cabinet_draft("Alpha 滯留測試")},
+        )
+        assert alpha.status_code == 201
+        alpha_id = alpha.json()["id"]
+        client.post(
+            "/api/product-models",
+            headers={"X-Tenant-Id": "tenant-beta"},
+            json={"expectedRevision": 0, "draft": _cabinet_draft("Beta 空白驗證")},
+        )
+
+    context = browser_instance.new_context(locale="zh-TW", viewport={"width": 1280, "height": 900})
+    context.add_init_script(
+        "if (!sessionStorage.getItem('__seededTenant')) { localStorage.setItem('fox3d.tenant', 'tenant-alpha'); sessionStorage.setItem('__seededTenant', '1'); }"
+    )
+    page = context.new_page()
+    page.add_init_script("window.mountRecipeViewer = () => () => {};")
+    held_detail: list[Route] = []
+    block_detail = {"on": False}
+
+    def intercept(route: Route) -> None:
+        path = _path(route.request.url)
+        if block_detail["on"] and route.request.method == "GET" and path == f"/api/product-models/{alpha_id}":
+            held_detail.append(route)
+            return
+        route.fallback()
+
+    page.route("**/api/product-models**", intercept)
+    page.expose_function("__heldDetailCount", lambda: len(held_detail))
+    try:
+        page.goto(f"{base}/admin/recipes/models", wait_until="domcontentloaded")
+        _wait_shell(page)
+        expect(page.get_by_role("button", name=re.compile("Alpha 滯留測試"))).to_be_visible(timeout=20_000)
+        block_detail["on"] = True
+        model_btn = page.get_by_role("button", name=re.compile("Alpha 滯留測試"))
+        with page.expect_request(
+            lambda r: r.method == "GET" and _path(r.url) == f"/api/product-models/{alpha_id}",
+            timeout=10_000,
+        ):
+            model_btn.click()
+        page.wait_for_function("async () => (await window.__heldDetailCount()) > 0", timeout=10_000)
+
+        page.locator("#tenant").fill("tenant-beta")
+        page.locator("#tenant").dispatch_event("change")
+        expect(page.locator('#master-form input[name="name"]')).to_have_value("", timeout=5_000)
+        expect(page.locator("#save")).to_be_disabled()
+
+        held_detail[0].fulfill(
+            json={
+                "id": alpha_id,
+                "revision": 1,
+                "inputHash": "stale-hash",
+                "draft": _cabinet_draft("Alpha 滯留測試"),
+                "readiness": {"previewReady": True, "assumptions": []},
+            }
+        )
+        expect(page.locator('#master-form input[name="name"]')).to_have_value("")
+        expect(page.locator("#revision")).to_contain_text("新模型資料", timeout=5_000)
+        expect(page.locator("#masters")).to_contain_text("Beta 空白驗證", timeout=20_000)
+        assert "Alpha 滯留測試" not in page.locator("#masters").inner_text()
+    finally:
+        context.close()
+
+
+def test_golden_plan_failure_and_delayed_response_clear_stale_dna(
+    admin_page: Page, admin_server: dict[str, Any]
+) -> None:
+    base = admin_server["base_url"]
+    page = admin_page
+    held_plan: list[Route] = []
+    hold_plan = {"on": False}
+    fail_single_plan = {"on": False}
+    stale_marker = "STALE-DNA-MARKER-FIXTURE"
+
+    def intercept(route: Route) -> None:
+        req = route.request
+        path = _path(req.url)
+        if hold_plan["on"] and req.method == "GET" and path.endswith("/plan"):
+            held_plan.append(route)
+            return
+        if fail_single_plan["on"] and req.method == "GET" and path.endswith("/plan") and "FIXTURE_SINGLE_V1" in req.url:
+            route.fulfill(status=503, json={"detail": "plan unavailable"})
+            return
+        if req.method == "GET" and "/twin" in path:
+            route.fulfill(
+                json={
+                    "exportId": stale_marker,
+                    "manifest": {"contentHash": "abcd", "twins": [{"sku": "fixture", "twinId": stale_marker}]},
+                    "twin": {"sku": "fixture", "twinId": stale_marker},
+                }
+            )
+            return
+        route.fallback()
+
+    page.add_init_script("window.mountRecipeViewer = () => () => {};")
+    page.expose_function("__heldPlanCount", lambda: len(held_plan))
+    page.route("**/api/**", intercept)
+    page.goto(f"{base}/admin/recipes/golden", wait_until="domcontentloaded")
+    _wait_shell(page)
+    page.locator("#version").select_option("FIXTURE_MASTER_V1")
+    expect(page.locator("#dna-summary")).to_contain_text("PREVIEW_FIXTURE", timeout=20_000)
+    expect(page.locator("#dna-json")).to_contain_text(stale_marker)
+    expect(page.locator("#dna-download-btn")).to_be_enabled()
+
+    hold_plan["on"] = True
+    page.locator("#version").select_option("FIXTURE_SINGLE_V1")
+    expect(page.locator("#dna-download-btn")).to_be_disabled()
+    expect(page.locator("#dna-json")).not_to_contain_text(stale_marker)
+    page.wait_for_function("async () => (await window.__heldPlanCount()) > 0", timeout=10_000)
+
+    page.locator("#version").select_option("FIXTURE_MASTER_V1")
+    expect(page.locator("#dna-json")).not_to_contain_text(stale_marker)
+    held_plan[0].fulfill(status=503, json={"detail": "stale single plan"})
+    expect(page.locator("#dna-json")).not_to_contain_text("stale single plan")
+
+    hold_plan["on"] = False
+    fail_single_plan["on"] = True
+    page.locator("#version").select_option("FIXTURE_SINGLE_V1")
+    expect(page.locator("#notice")).to_have_class("error", timeout=10_000)
+    expect(page.locator("#dna-download-btn")).to_be_disabled()
+    expect(page.locator("#dna-json")).not_to_contain_text(stale_marker)
+    expect(page.locator("#dna-json")).to_contain_text("無法載入配方")

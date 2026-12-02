@@ -249,6 +249,8 @@ def test_golden_static_dom_and_dialog_contract():
     for required_id in ('tenant', 'golden-confirm-dialog'):
         assert required_id in html_ids
     assert "dialog.returnValue = ''" in js
+    assert 'latestDnaPayload = null' in js
+    assert 'renderBlockedDna' in js
 
 
 def test_golden_and_product_dna_cross_tenant_get_404_and_no_release_claim(tmp_path, monkeypatch):

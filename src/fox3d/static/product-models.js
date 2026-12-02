@@ -60,6 +60,7 @@
   let masterInventory = [], categoryTree = [], categoryNodes = new Map(), categoryFilter = 'all';
   let classification = null, classificationDirty = false, pendingNewCategory = null;
   let revisionRows = [], pickedRevision = null, restoreSnapshot = null, revisionPickToken = 0, mastersLoadToken = 0, revisionLoadToken = 0;
+  let workspaceBootToken = 0, catalogLoadToken = 0, assetsLoadToken = 0, workspaceBooting = false;
 
   const numeric = ['widthMm', 'depthMm', 'heightMm', 'panelMm', 'backMm', 'doorMm', 'gapMm', 'rows'];
   const labels = {
@@ -161,15 +162,51 @@
     viewId = '';
   }
 
+  function clearTenantScopedUi() {
+    mastersLoadToken++;
+    revisionLoadToken++;
+    revisionPickToken++;
+    catalogLoadToken++;
+    assetsLoadToken++;
+    selected = null;
+    group = null;
+    dirty = false;
+    classificationDirty = false;
+    createAttempt = null;
+    task = null;
+    previewBinding = null;
+    reviewAsset = null;
+    masterInventory = [];
+    categoryTree = [];
+    categoryNodes = new Map();
+    categoryFilter = 'all';
+    revisionRows = [];
+    pickedRevision = null;
+    $('groups').replaceChildren();
+    $('masters').replaceChildren();
+    $('generated-masters').replaceChildren();
+    $('category-tree').replaceChildren();
+    $('usage-list').replaceChildren();
+    $('source-files').replaceChildren();
+    $('sources-panel').hidden = true;
+    $('source-preview').hidden = true;
+    $('usage-form').hidden = true;
+    newMaster();
+    window.dispatchEvent(new CustomEvent('product-master-selected', { detail: null }));
+  }
+
   async function loadCatalog(append = false) {
     if (!append) offset = 0;
+    const token = catalogLoadToken;
+    const reqTenant = currentTenant();
     const p = new URLSearchParams({
       q: $('query').value,
       family: $('family').value,
       subtype: $('subtype').value,
       offset: String(offset),
     });
-    const data = await api('/catalog?' + p);
+    const data = await api('/catalog?' + p, { tenant: reqTenant });
+    if (token !== catalogLoadToken || currentTenant() !== reqTenant) return;
     if (!append) $('groups').replaceChildren();
     for (const g of (data.items || [])) {
       const detail = h('small', {
@@ -323,7 +360,10 @@
       b.onclick = run(async () => {
         if (!canLeave()) return;
         pendingNewCategory = null;
-        selected = await api('/' + encodeURIComponent(item.id));
+        const reqTenant = currentTenant();
+        const detail = await api('/' + encodeURIComponent(item.id), { tenant: reqTenant });
+        if (currentTenant() !== reqTenant) return;
+        selected = detail;
         fill(selected.draft);
         group = null;
         $('sources-panel').hidden = true;
@@ -343,10 +383,11 @@
 
   async function loadMasters() {
     const token = ++mastersLoadToken;
+    const reqTenant = currentTenant();
     let pageOffset = 0, total = 1, inv = [], tree = [];
     while (pageOffset < total) {
-      const data = await api(`?offset=${pageOffset}&limit=200`);
-      if (token !== mastersLoadToken) return;
+      const data = await api(`?offset=${pageOffset}&limit=200`, { tenant: reqTenant });
+      if (token !== mastersLoadToken || currentTenant() !== reqTenant) return;
       tree = data.categoryTree || [];
       const pageItems = data.items || [];
       inv = inv.concat(pageItems);
@@ -357,7 +398,7 @@
         break;
       }
     }
-    if (token !== mastersLoadToken) return;
+    if (token !== mastersLoadToken || currentTenant() !== reqTenant) return;
     masterInventory = inv;
     categoryTree = tree;
     categoryNodes = new Map();
@@ -388,8 +429,9 @@
       return;
     }
     const mid = selected.id;
-    const c = await api('/' + encodeURIComponent(mid) + '/classification');
-    if (selected?.id !== mid) return;
+    const reqTenant = currentTenant();
+    const c = await api('/' + encodeURIComponent(mid) + '/classification', { tenant: reqTenant });
+    if (selected?.id !== mid || currentTenant() !== reqTenant) return;
     classification = c;
     $('model-category').value = pendingNewCategory || c.categoryId;
     $('classification-save').disabled = false;
@@ -449,7 +491,10 @@
   }
 
   async function loadAssets() {
+    const token = assetsLoadToken;
+    const reqTenant = currentTenant();
     const data = await fetchAllPages('/assets');
+    if (token !== assetsLoadToken || currentTenant() !== reqTenant) return;
     assets = data.items || [];
     assetsTotal = Math.max(Number(data.total) || 0, assets.length);
     assetsSkipped = Number(data.skipped) || 0;
@@ -1096,7 +1141,7 @@
     const id = selected.id;
     const reqTenant = currentTenant();
     const s = await api('/' + encodeURIComponent(id) + '/preview', { tenant: reqTenant });
-    if (selected?.id !== id) return;
+    if (selected?.id !== id || currentTenant() !== reqTenant) return;
     const active = ['queued', 'running'].includes(s.state);
     const taskId = active ? s.taskId : null;
     task = taskId;
@@ -1226,7 +1271,7 @@
   $('add-face').onclick = () => { addFace(); staleForm(); };
 
   form.onsubmit = run(async () => {
-    if (busy || confirmOpen) return;
+    if (busy || confirmOpen || workspaceBooting) return;
     const reqTenant = currentTenant();
     const payloadDraft = draft();
     const expectedRevision = selected?.revision || 0;
@@ -1251,6 +1296,7 @@
         tenant: reqTenant,
         body: body(savePayload),
       });
+      if (currentTenant() !== reqTenant) return;
       if (pendingNewCategory) {
         try {
           const c = await api('/' + encodeURIComponent(selected.id) + '/classification', { tenant: reqTenant });
@@ -1328,23 +1374,48 @@
   });
 
   async function bootWorkspace(isTenantSwitch = false) {
-    const data = await api('/catalog');
-    fillSelect($('family'), data.families, $('family').value, '全部七類');
-    fillSelect($('subtype'), data.subtypes, $('subtype').value, '所有櫃型');
-    fillSelect($('edit-family'), { ...(data.families || {}), mat: '地墊／洗漱墊' }, 'coaster');
-    fillSelect($('edit-subtype'), data.subtypes, 'other');
-    recipeReferences = (await api('/recipe-references')).items || [];
-    $('recipe-reference').replaceChildren(
-      ...recipeReferences.map(r => opt(r.draft?.name ?? '', r.sku ?? ''))
-    );
-    await loadAssets();
-    await loadCatalog();
-    await loadMasters();
-    newMaster();
-    if (!isTenantSwitch && window.location.hash === '#usage-panel') switchView('materials');
-    notice(isTenantSwitch
-      ? `已切換至租戶「${activeTenant}」；從左側分類找模型。`
-      : '從左側分類找模型。分類可展開到櫃型與層數；歷史圖片請切換「素材資料庫」。');
+    const token = ++workspaceBootToken;
+    const bootTenant = currentTenant();
+    if (isTenantSwitch) {
+      workspaceBooting = true;
+      setWorkspaceLocked(true);
+      clearTenantScopedUi();
+      notice(`正在切換至租戶「${bootTenant}」…`);
+    }
+    try {
+      const data = await api('/catalog', { tenant: bootTenant });
+      if (token !== workspaceBootToken || currentTenant() !== bootTenant) return;
+      fillSelect($('family'), data.families, $('family').value, '全部七類');
+      fillSelect($('subtype'), data.subtypes, $('subtype').value, '所有櫃型');
+      fillSelect($('edit-family'), { ...(data.families || {}), mat: '地墊／洗漱墊' }, 'coaster');
+      fillSelect($('edit-subtype'), data.subtypes, 'other');
+      recipeReferences = (await api('/recipe-references', { tenant: bootTenant })).items || [];
+      if (token !== workspaceBootToken || currentTenant() !== bootTenant) return;
+      $('recipe-reference').replaceChildren(
+        ...recipeReferences.map(r => opt(r.draft?.name ?? '', r.sku ?? ''))
+      );
+      await loadAssets();
+      if (token !== workspaceBootToken || currentTenant() !== bootTenant) return;
+      await loadCatalog();
+      if (token !== workspaceBootToken || currentTenant() !== bootTenant) return;
+      await loadMasters();
+      if (token !== workspaceBootToken || currentTenant() !== bootTenant) return;
+      newMaster();
+      if (!isTenantSwitch && window.location.hash === '#usage-panel') switchView('materials');
+      notice(isTenantSwitch
+        ? `已切換至租戶「${bootTenant}」；從左側分類找模型。`
+        : '從左側分類找模型。分類可展開到櫃型與層數；歷史圖片請切換「素材資料庫」。');
+    } catch (err) {
+      if (token === workspaceBootToken && currentTenant() === bootTenant) {
+        clearTenantScopedUi();
+        notice(err.message, true);
+      }
+    } finally {
+      if (token === workspaceBootToken && currentTenant() === bootTenant) {
+        workspaceBooting = false;
+        setWorkspaceLocked(false);
+      }
+    }
   }
 
   if ($('tenant')) {
@@ -1359,10 +1430,6 @@
       try {
         if (window.localStorage) window.localStorage.setItem(TENANT_KEY, next);
       } catch { /* storage blocked */ }
-      group = null;
-      selected = null;
-      dirty = false;
-      classificationDirty = false;
       await bootWorkspace(true);
     }));
   }

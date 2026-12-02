@@ -152,6 +152,9 @@ def test_product_models_static_dom_and_dialog_contract():
     for required_id in ('tenant', 'model-confirm-dialog', 'restore-revision-dialog'):
         assert required_id in html_ids
     assert "dialog.returnValue = ''" in js
+    assert 'clearTenantScopedUi' in js
+    assert 'workspaceBootToken' in js
+    assert 'workspaceBooting' in js
 
 
 def test_cross_tenant_get_and_write_routes_return_404(tmp_path):

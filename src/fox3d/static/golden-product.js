@@ -217,7 +217,7 @@
         `/api/product-dna/v1/families/${encodeURIComponent(familyId)}/skus/${encodeURIComponent(sku)}/twin?version=${encodeURIComponent(version)}`,
         { tenant: reqTenant }
       );
-      if (reqToken !== serial) return;
+      if (reqToken !== serial || currentTenant() !== reqTenant) return;
       renderDna(twin, `單一 SKU 數位雙生 (${sku})`);
     } catch (e) {
       if (reqToken !== serial) return;
@@ -422,10 +422,12 @@
     const version = $('version').value;
     const reqTenant = currentTenant();
     clearTimeout(timer);
+    statusSerial++;
     current = null;
     generation = null;
     busy = false;
     lastRendered = null;
+    latestDnaPayload = null;
     $('cancel').hidden = true;
     $('accept').checked = false;
     controls();
@@ -433,10 +435,14 @@
     $('results').replaceChildren();
     $('lineage').textContent = '尚無本次驗證成果';
     $('stale').hidden = true;
+    $('truth').replaceChildren();
+    $('boards').replaceChildren();
+    renderBlockedDna('正在載入此選擇的 Product DNA…');
+    if (disposeViewer) { disposeViewer(); disposeViewer = null; }
     if (!sku || !version) return;
     try {
       const p = await api(base(sku) + '/plan?version=' + encodeURIComponent(version), { tenant: reqTenant });
-      if (token !== serial) return;
+      if (token !== serial || currentTenant() !== reqTenant) return;
       current = p;
       renderTruthRows(p);
       renderBoardsTable(p.golden?.spec?.components || []);
@@ -457,7 +463,9 @@
       loadDna(token, reqTenant);
       await poll(token, sku, version, reqTenant);
     } catch (e) {
-      if (token === serial) setNotice(e.message, true);
+      if (token !== serial || currentTenant() !== reqTenant) return;
+      renderBlockedDna('無法載入配方；Product DNA 已清空：' + e.message);
+      setNotice(e.message, true);
     }
   }
 
