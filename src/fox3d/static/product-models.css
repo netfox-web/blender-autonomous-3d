@@ -122,6 +122,25 @@ body {
   border-color: var(--accent-border);
 }
 
+.topbar-tenant {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0;
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--text-secondary);
+  max-width: 100%;
+}
+
+.topbar-tenant input:not([type="checkbox"]) {
+  width: 160px;
+  max-width: 52vw;
+  margin-top: 0;
+  padding: 6px 10px;
+  font-size: 12.5px;
+}
+
 /* Main Container */
 main {
   max-width: 1740px;
@@ -422,10 +441,47 @@ h3 {
   display: none;
 }
 
-#batch-message.error {
+#batch-message.error,
+#readiness.blocked,
+.status-banner.error {
   background: var(--danger-bg);
   border-color: var(--danger-border);
   color: var(--danger-text);
+}
+
+#readiness.ready {
+  background: var(--accent-soft);
+  border-color: var(--accent-border);
+  color: var(--accent);
+}
+
+.render-status.error {
+  font-size: 12.5px;
+  font-weight: 600;
+  color: var(--danger-text);
+  background: var(--danger-bg);
+  border: 1px solid var(--danger-border);
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+}
+
+dialog {
+  border: 1px solid var(--border);
+  border-radius: var(--radius-lg);
+  width: 520px;
+  max-width: 94vw;
+  padding: 22px 24px;
+  color: var(--text);
+  background: var(--surface);
+  box-shadow: 0 20px 60px rgba(16, 24, 20, 0.22);
+}
+
+dialog::backdrop {
+  background: rgba(16, 24, 20, 0.45);
+}
+
+dialog p {
+  overflow-wrap: anywhere;
 }
 
 /* Collapsible Classification Section */
@@ -994,6 +1050,10 @@ a:focus-visible {
 @media (max-width: 1380px) {
   .studio-workspace {
     grid-template-columns: 300px minmax(0, 1fr);
+  }
+  .studio-sidebar {
+    position: static;
+    max-height: none;
   }
   .inspector-column {
     grid-column: 1 / -1;

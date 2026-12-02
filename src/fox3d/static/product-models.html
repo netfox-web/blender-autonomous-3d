@@ -19,6 +19,10 @@
       <span class="brand-mark">妃</span>
       <span>收納王妃<small>PRODUCT STUDIO · 商品 3D 建模與套圖工作台</small></span>
     </a>
+    <label class="topbar-tenant">
+      <span>租戶</span>
+      <input id="tenant" value="sonaqueen-home" maxlength="120" spellcheck="false" aria-label="租戶編號">
+    </label>
   </header>
 
   <main>
@@ -528,8 +532,20 @@
       <h2>確認還原版本</h2>
       <p id="restore-revision-summary" class="muted"></p>
       <div class="actions">
-        <button type="submit" value="cancel" class="secondary">取消</button>
+        <button type="submit" value="cancel" id="restore-revision-cancel" class="secondary">取消</button>
         <button type="submit" value="confirm" id="restore-revision-confirm" class="primary">確認還原</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="model-confirm-dialog">
+    <form id="model-confirm-form" method="dialog">
+      <h2 id="model-confirm-title">確認操作</h2>
+      <p id="model-confirm-summary" class="muted"></p>
+      <ul id="model-confirm-details" class="assumptions-list"></ul>
+      <div class="actions">
+        <button type="button" id="model-confirm-cancel" class="secondary">取消</button>
+        <button type="submit" value="confirm" id="model-confirm-ok" class="primary">確認執行</button>
       </div>
     </form>
   </dialog>

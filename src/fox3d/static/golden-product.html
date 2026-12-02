@@ -17,6 +17,10 @@
       <span class="brand-mark">妃</span>
       <span>收納王妃<small>PRODUCT STUDIO · 三層櫃 Golden 與 Product DNA 工作台</small></span>
     </a>
+    <label class="topbar-tenant">
+      <span>租戶</span>
+      <input id="tenant" value="sonaqueen-home" maxlength="120" spellcheck="false" aria-label="租戶編號">
+    </label>
   </header>
 
   <main class="workspace">
@@ -118,5 +122,17 @@
       </section>
     </div>
   </main>
+
+  <dialog id="golden-confirm-dialog">
+    <form id="golden-confirm-form" method="dialog">
+      <h2 id="golden-confirm-title">確認接受預覽假設並啟動 Blender 算圖</h2>
+      <p id="golden-confirm-summary" class="muted"></p>
+      <ul id="golden-confirm-details" class="golden-confirm-list"></ul>
+      <div class="dialog-footer">
+        <button type="button" id="golden-confirm-cancel" class="secondary">取消</button>
+        <button type="submit" value="confirm" id="golden-confirm-ok" class="primary">確認啟動算圖</button>
+      </div>
+    </form>
+  </dialog>
 </body>
 </html>

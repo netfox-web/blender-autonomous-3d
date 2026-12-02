@@ -1,6 +1,7 @@
 (() => {
   'use strict';
-  const $ = id => document.getElementById(id), tenant = 'sonaqueen-home', base = '/api/product-models';
+  const $ = id => document.getElementById(id), base = '/api/product-models';
+  const tenant = () => {const v = ($('tenant') && $('tenant').value || '').trim(); if (v) return v; try {const s = (window.localStorage && window.localStorage.getItem('fox3d.tenant') || '').trim(); if (s) return s;} catch {} return 'sonaqueen-home';};
   const scenes = {STUDIO:'白底棚拍',WARM_ROOM:'暖色簡易背景',COOL_ROOM:'冷色簡易背景',LIVING_ROOM:'客廳',KITCHEN:'廚房'};
   const views = {THREE_QUARTER:'右前方',LEFT:'左前方',FRONT:'正前方'};
   const states = {queued:'等待中',running:'生成中',succeeded:'完成',failed:'失敗',cancelled:'已取消',interrupted:'已中斷'};
@@ -13,7 +14,7 @@
     const writing=options.method&&options.method!=='GET';
     const failed=writing?'送出失敗':'讀取失敗';
     let r;
-    try {r=await fetch(base+path,{...options,headers:{'Content-Type':'application/json','X-Tenant-Id':tenant}});}
+    try {r=await fetch(base+path,{...options,headers:{'Content-Type':'application/json','X-Tenant-Id':tenant()}});}
     catch {throw Error(failed+'：網路錯誤，請確認連線後再試。');}
     let d=null;
     try {d=await r.json();} catch {d=null;}
@@ -58,7 +59,7 @@
     const host=$('batch-history');
     const fragment=document.createDocumentFragment();
     for(const row of d.items){
-      const url=name=>`${base}/${id}/composition/files/${name}?`+new URLSearchParams({workspace:tenant,generation:row.generationId});
+      const url=name=>`${base}/${encodeURIComponent(id)}/composition/files/${encodeURIComponent(name)}?`+new URLSearchParams({workspace:tenant(),generation:row.generationId});
       const viewKey=row.view||'THREE_QUARTER';
       const article=document.createElement('article');
       article.className='variant-card';
