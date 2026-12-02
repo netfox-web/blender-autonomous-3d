@@ -1,4 +1,7 @@
 import io
+from pathlib import Path
+import re
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -134,3 +137,109 @@ def test_api_missing_tenant_stale_generation_and_mock_gate(tmp_path):
     assert c.get(url+'/files/glb?workspace=t&generation=../../x').status_code==409
     payload.update(expectedRevision=1,assumptionsAccepted=False)
     assert c.post(url+'/preview',headers=h,json=payload).status_code==422
+
+
+def test_product_models_static_dom_and_dialog_contract():
+    static = Path(__file__).resolve().parents[1] / 'src' / 'fox3d' / 'static'
+    js = (static / 'product-models.js').read_text(encoding='utf-8')
+    html = (static / 'product-models.html').read_text(encoding='utf-8')
+    for sink in ('innerHTML', 'outerHTML', 'insertAdjacentHTML', 'document.write'):
+        assert sink not in js, f'product-models.js must not use {sink}'
+    html_ids = {match.group(1) for match in re.finditer(r'\bid="([^"]+)"', html)}
+    js_ids = {match.group(1) for match in re.finditer(r"""\$\(['"]([a-zA-Z0-9_-]+)['"]\)""", js)}
+    missing = sorted(js_ids - html_ids)
+    assert not missing, f'product-models.js references missing HTML ids: {missing}'
+    for required_id in ('tenant', 'model-confirm-dialog', 'restore-revision-dialog'):
+        assert required_id in html_ids
+    assert "dialog.returnValue = ''" in js
+
+
+def test_cross_tenant_get_and_write_routes_return_404(tmp_path):
+    from fox3d import asset_usage, print_assets
+
+    buf = io.BytesIO()
+    Image.new('RGB', (64, 64), 'green').save(buf, 'PNG')
+    art = print_assets.import_asset(tmp_path, 'tenant-alpha', buf.getvalue(), 'panel.png')
+    asset_usage.classify(tmp_path, 'tenant-alpha', art['id'], 'ARTWORK', 'Verified fixture artwork', 0)
+
+    app = FastAPI()
+    app.include_router(product_models_router(lambda: SimpleNamespace(root=tmp_path, mock_blender=True)))
+    client = TestClient(app)
+    alpha = {'X-Tenant-Id': 'tenant-alpha'}
+    beta = {'X-Tenant-Id': 'tenant-beta'}
+
+    draft = cabinet()
+    draft['variants'] = [{'sku': 'ALPHA-SKU-1', 'artworkAssetId': art['id'], 'note': 'alpha note'}]
+    draft['printFaces'] = [{'name': '門片正面', 'widthMm': 380.0, 'heightMm': 270.0, 'bleedMm': 3.0, 'evidence': 'fixture mm'}]
+    created = client.post('/api/product-models', headers=alpha, json={'draft': draft, 'expectedRevision': 0})
+    assert created.status_code == 201
+    mid = created.json()['id']
+
+    cls_res = client.put(f'/api/product-models/{mid}/classification', headers=alpha, json={'categoryId': 'open_3', 'expectedRevision': 0})
+    assert cls_res.status_code == 200
+
+    for path in (
+        f'/api/product-models/{mid}',
+        f'/api/product-models/{mid}/revisions',
+        f'/api/product-models/{mid}/revisions/1',
+        f'/api/product-models/{mid}/classification',
+        f'/api/product-models/{mid}/preview',
+        f'/api/product-models/{mid}/composition',
+        f'/api/product-models/{mid}/compositions',
+    ):
+        assert client.get(path, headers=alpha).status_code == 200, path
+        assert client.get(path, headers=beta).status_code == 404, path
+
+    assert client.get(f'/api/product-models/{mid}/files/glb', params={'workspace': 'tenant-beta', 'generation': 'a' * 36}).status_code == 404
+    assert client.get(f'/api/product-models/{mid}/composition/files/beauty.png', params={'workspace': 'tenant-beta', 'generation': 'a' * 36}).status_code == 404
+
+    assert client.get('/api/product-models', headers=beta).json()['items'] == []
+    assert client.get('/api/product-models/assets', headers=beta).json()['items'] == []
+    assert client.put(f'/api/product-models/{mid}', headers=beta, json={'draft': cabinet(), 'expectedRevision': 1}).status_code == 404
+    assert client.put(f'/api/product-models/{mid}/classification', headers=beta, json={'categoryId': 'open_3', 'expectedRevision': 1}).status_code == 404
+    assert client.post(f'/api/product-models/{mid}/revisions/1/restore', headers=beta, json={'expectedRevision': 1}).status_code == 404
+    assert client.put(f'/api/product-models/assets/{art["id"]}/usage', headers=beta, json={'role': 'ARTWORK', 'note': 'cross tenant', 'expectedRevision': 1}).status_code == 404
+
+
+def test_create_idempotency_concurrent_requests_create_once(tmp_path):
+    app = FastAPI()
+    app.include_router(product_models_router(lambda: SimpleNamespace(root=tmp_path, mock_blender=True)))
+    barrier = threading.Barrier(2)
+    results = []
+
+    def worker():
+        with TestClient(app) as c:
+            barrier.wait(timeout=5)
+            res = c.post(
+                '/api/product-models',
+                headers={'X-Tenant-Id': 'tenant-idem'},
+                json={'draft': cabinet(), 'expectedRevision': 0, 'idempotencyKey': 'idem-key-1023'},
+            )
+            results.append((res.status_code, res.json()['id']))
+
+    threads = [threading.Thread(target=worker) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10)
+
+    assert len(results) == 2
+    assert all(code == 201 for code, _ in results)
+    assert results[0][1] == results[1][1]
+    assert m.listing(tmp_path, 'tenant-idem')['total'] == 1
+
+
+def test_hostile_strings_roundtrip_as_data_without_claiming_release(tmp_path):
+    hostile = '"><img src=x onerror=alert(1)>'
+    d = cabinet()
+    d['name'] = hostile
+    d['variants'] = [{'sku': hostile, 'artworkAssetId': '', 'note': hostile}]
+    d['printFaces'] = [{'name': hostile, 'widthMm': 200.0, 'heightMm': 150.0, 'bleedMm': 2.0, 'evidence': hostile, 'originNote': hostile}]
+    saved = m.save(tmp_path, 'tenant-xss', d, 0)
+    assert saved['draft']['name'] == hostile
+    assert saved['draft']['variants'][0]['sku'] == hostile
+    assert saved['draft']['printFaces'][0]['name'] == hostile
+    assert saved['productionReady'] is False
+    assert saved['readiness']['previewReady'] is True
+    assert saved['readiness']['printReady'] is False
+    assert saved['readiness']['physicalDimensionsVerified'] is False
