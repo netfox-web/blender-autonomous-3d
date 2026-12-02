@@ -279,6 +279,8 @@ def validate_artworks(root,tid,data):
             asset_usage.require_artwork(root,tid,variant['artworkAssetId'])
 
 def save(root,tid,data,revision,mid=None):
+    if mid is not None and not re.fullmatch(r'[a-f0-9-]{36}',str(mid)):
+        raise ValueError('模型編號格式無效')
     m=Master.model_validate(data)
     if m.sourceGroupId and not any(g['id']==m.sourceGroupId for g in nas.checked_snapshot(root).get('groups',[])):
         raise ValueError('來源群組已失效，請重新選擇')

@@ -179,7 +179,8 @@ def product_models_router(provider):
         return call(categories.save,root(),tid(x_tenant_id),mid,body.categoryId,body.expectedRevision)
     @r.put('/api/product-models/{mid}')
     def save(mid:str,body:Save,x_tenant_id:str|None=Header(None)):
-        return call(models.save,root(),tid(x_tenant_id),body.draft.model_dump(),body.expectedRevision,mid)
+        t=tid(x_tenant_id); call(models.get,root(),t,mid)
+        return call(models.save,root(),t,body.draft.model_dump(),body.expectedRevision,mid)
     @r.post('/api/product-models/{mid}/preview',status_code=202)
     def preview(mid:str,body:Generate,x_tenant_id:str|None=Header(None)):
         t=tid(x_tenant_id); item=call(models.get,root(),t,mid)
