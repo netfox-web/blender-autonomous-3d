@@ -476,6 +476,105 @@ def test_late_ai_layout_does_not_replace_selected_scene(admin_page: Page, admin_
     assert page.locator('#scene-name').input_value() == selected
 
 
+def _running_batch_for_poll(batch_id: str = 'batch_poll') -> dict[str, Any]:
+    return {
+        'batchId': batch_id,
+        'state': 'running',
+        'completed': 0,
+        'total': 1,
+        'succeeded': 0,
+        'failed': 0,
+        'items': [{
+            'itemId': 'item_01',
+            'state': 'running',
+            'sceneName': 'Scene',
+            'themeLabel': 'Theme',
+            'viewLabel': 'View',
+            'index': 1,
+        }],
+    }
+
+
+def test_running_batch_poll_survives_scene_switch(
+    admin_page: Page, admin_server: dict[str, Any]
+) -> None:
+    page = admin_page
+    batch_id = 'batch_scene_switch'
+    running = _running_batch_for_poll(batch_id)
+    completed = {**running, 'state': 'completed', 'completed': 1, 'succeeded': 1,
+                 'items': [{**running['items'][0], 'state': 'succeeded'}]}
+    detail_calls = 0
+    pending_poll: list[Route] = []
+
+    def batches(route: Route) -> None:
+        if route.request.method == 'POST':
+            route.fulfill(json=running)
+            return
+        route.fallback()
+
+    def detail(route: Route) -> None:
+        nonlocal detail_calls
+        detail_calls += 1
+        if detail_calls == 1:
+            route.fulfill(json=running)
+            return
+        pending_poll.append(route)
+
+    page.expose_function('__fox3dPendingPoll', lambda: len(pending_poll))
+    page.route('**/api/ecommerce-scenes/batches', batches)
+    page.route(f'**/api/ecommerce-scenes/batches/{batch_id}', detail)
+    open_studio(page, admin_server)
+    page.locator('#blender-matrix-btn').click()
+    _wait_for_pending(page, '__fox3dPendingPoll', 1)
+    page.locator('[data-tab="tab-scene"]').click()
+    page.locator('#scene-tabs [data-scene-id]').nth(1).click()
+    pending_poll[0].fulfill(json=completed)
+    page.wait_for_function(
+        "() => document.querySelector('#blender-batch-status').textContent.includes('已完成')"
+    )
+    assert '執行中' not in page.locator('#blender-batch-status').inner_text()
+
+
+def test_running_batch_poll_survives_new_scene(
+    admin_page: Page, admin_server: dict[str, Any]
+) -> None:
+    page = admin_page
+    batch_id = 'batch_new_scene'
+    running = _running_batch_for_poll(batch_id)
+    completed = {**running, 'state': 'completed', 'completed': 1, 'succeeded': 1,
+                 'items': [{**running['items'][0], 'state': 'succeeded'}]}
+    detail_calls = 0
+    pending_poll: list[Route] = []
+
+    def batches(route: Route) -> None:
+        if route.request.method == 'POST':
+            route.fulfill(json=running)
+            return
+        route.fallback()
+
+    def detail(route: Route) -> None:
+        nonlocal detail_calls
+        detail_calls += 1
+        if detail_calls == 1:
+            route.fulfill(json=running)
+            return
+        pending_poll.append(route)
+
+    page.expose_function('__fox3dPendingPoll', lambda: len(pending_poll))
+    page.route('**/api/ecommerce-scenes/batches', batches)
+    page.route(f'**/api/ecommerce-scenes/batches/{batch_id}', detail)
+    open_studio(page, admin_server)
+    page.locator('#blender-matrix-btn').click()
+    _wait_for_pending(page, '__fox3dPendingPoll', 1)
+    page.locator('[data-tab="tab-scene"]').click()
+    page.locator('#new-scene-btn').click()
+    pending_poll[0].fulfill(json=completed)
+    page.wait_for_function(
+        "() => document.querySelector('#blender-batch-status').textContent.includes('已完成')"
+    )
+    assert page.locator('#download-zip-link').evaluate('el => !el.hidden')
+
+
 def test_batch_submission_response_after_scene_switch_does_not_take_over(
     admin_page: Page, admin_server: dict[str, Any]
 ) -> None:

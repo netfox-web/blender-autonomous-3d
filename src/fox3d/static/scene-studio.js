@@ -243,8 +243,6 @@
       btn.addEventListener('click', () => {
         if (!scene) return;
         ++sceneToken;
-        ++batchToken;
-        clearTimeout(state.pollTimer);
         state.currentScene = clone(scene);
         state.selectedTarget = { kind: 'cabinet', index: -1 };
         syncSceneInputsFromState();
@@ -1909,8 +1907,6 @@
 
     $('new-scene-btn').addEventListener('click', () => {
       ++sceneToken;
-      ++batchToken;
-      clearTimeout(state.pollTimer);
       state.currentScene = {
         id: 'SCENE_CUSTOM_' + Date.now().toString(36).toUpperCase(),
         name: '我的自訂電商場景',
