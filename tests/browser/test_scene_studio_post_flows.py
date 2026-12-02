@@ -362,3 +362,132 @@ def test_batch_history_delete_confirm_snapshot_and_single_inflight(
     page.wait_for_function("() => !document.getElementById('batch-delete-confirm').disabled")
     assert page.locator('#studio-notice').evaluate("el => el.classList.contains('error')")
     assert page.locator('#batch-history-list .batch-history-row[data-batch-id="hist_02"]').count() == 1
+
+
+def test_stale_batch_response_cannot_overwrite_selection(admin_page: Page, admin_server: dict[str, Any]) -> None:
+    page = admin_page
+    first = _history_batch(1)
+    second = _history_batch(2, state='failed', succeeded=0, failed=1)
+    pending: list[Route] = []
+    page.add_init_script("""(() => {
+        const original = window.fetch;
+        window.fetch = async (...args) => {
+            const response = await original(...args);
+            if (String(args[0]).endsWith('/batches/hist_01')) {
+                const json = response.json.bind(response);
+                response.json = async () => {
+                    const result = await json();
+                    window.__staleBatchRead = true;
+                    return result;
+                };
+            }
+            return response;
+        };
+    })()""")
+    page.expose_function('__fox3dStaleBatch', lambda: len(pending))
+    page.route('**/api/ecommerce-scenes/batches?**', lambda route: route.fulfill(
+        json={'items': [first, second], 'total': 2, 'offset': 0, 'limit': 15, 'skipped': 0}
+    ))
+    page.route('**/api/ecommerce-scenes/batches/hist_01', lambda route: pending.append(route))
+    page.route('**/api/ecommerce-scenes/batches/hist_02', lambda route: route.fulfill(json=second))
+    open_studio(page, admin_server)
+    page.locator('[data-batch-id="hist_01"] .history-open-btn').click()
+    _wait_for_pending(page, '__fox3dStaleBatch', 1)
+    page.locator('[data-batch-id="hist_02"] .history-open-btn').click()
+    page.wait_for_function("() => document.querySelector('#blender-batch-status').textContent.includes('失敗')")
+    pending[0].fulfill(json=first)
+    page.wait_for_function("() => window.__staleBatchRead === true")
+    assert page.locator('#batch-picker').input_value() == 'hist_02'
+    assert '失敗' in page.locator('#blender-batch-status').inner_text()
+
+
+def test_ai_failure_and_hostile_batch_text_are_not_success_or_markup(
+    admin_page: Page, admin_server: dict[str, Any]
+) -> None:
+    page = admin_page
+    hostile = '<img src=x onerror="window.injected=1">'
+    batch = {**_history_batch(1), 'cabinetName': hostile, 'items': [{
+        'itemId': 'item1', 'index': 1, 'state': 'succeeded', 'aiState': 'failed',
+        'aiError': hostile, 'sceneName': hostile, 'themeLabel': hostile, 'viewLabel': hostile,
+        'aiVariants': [{'state': 'failed', 'error': hostile}],
+    }]}
+    page.route('**/api/ecommerce-scenes/batches?**', lambda route: route.fulfill(
+        json={'items': [batch], 'total': 1, 'offset': 0, 'limit': 15, 'skipped': 0}
+    ))
+    page.route('**/api/ecommerce-scenes/batches/hist_01', lambda route: route.fulfill(json=batch))
+    open_studio(page, admin_server)
+    page.locator('[data-batch-id="hist_01"] .history-open-btn').click()
+    page.wait_for_function("() => document.querySelector('#blender-gallery').textContent.includes('AI 實景失敗')")
+    assert hostile in page.locator('#blender-gallery').inner_text()
+    assert '失敗' in page.locator('#blender-batch-status').inner_text()
+    assert page.locator('#blender-gallery img[src="x"]').count() == 0
+    assert page.evaluate('window.injected || 0') == 0
+
+
+def test_scene_save_disables_button_and_recovers_from_network_error(
+    admin_page: Page, admin_server: dict[str, Any]
+) -> None:
+    page = admin_page
+    pending: list[Route] = []
+    page.expose_function('__fox3dPendingSceneSave', lambda: len(pending))
+    page.route('**/api/ecommerce-scenes/scenes', lambda route: pending.append(route))
+    page.goto(admin_server['base_url'] + '/admin/recipes/scenes', wait_until='domcontentloaded')
+    page.wait_for_function("() => document.querySelectorAll('#matrix-scenes-list input').length > 0")
+    page.locator('[data-tab="tab-scene"]').click()
+    button = page.locator('#save-scene-btn')
+    button.click()
+    _wait_for_pending(page, '__fox3dPendingSceneSave', 1)
+    assert button.is_disabled()
+    button.evaluate("el => el.dispatchEvent(new MouseEvent('click', {bubbles:true}))")
+    assert len(pending) == 1
+    pending[0].abort()
+    page.wait_for_function("() => !document.querySelector('#save-scene-btn').disabled")
+    assert page.locator('#studio-notice').evaluate("el => el.classList.contains('error')")
+
+
+def test_late_ai_layout_does_not_replace_selected_scene(admin_page: Page, admin_server: dict[str, Any]) -> None:
+    page = admin_page
+    pending: list[Route] = []
+    page.expose_function('__fox3dPendingLayout', lambda: len(pending))
+    page.add_init_script("""(() => {
+        const original = window.fetch;
+        window.fetch = async (...args) => {
+            const response = await original(...args);
+            if (String(args[0]).endsWith('/ai-layout')) {
+                const json = response.json.bind(response);
+                response.json = async () => {
+                    const result = await json(); window.__layoutRead = true; return result;
+                };
+            }
+            return response;
+        };
+    })()""")
+    page.route('**/api/ecommerce-scenes/ai-layout', lambda route: pending.append(route))
+    page.goto(admin_server['base_url'] + '/admin/recipes/scenes', wait_until='domcontentloaded')
+    page.wait_for_function("() => document.querySelectorAll('#scene-tabs [data-scene-id]').length > 1")
+    page.locator('[data-tab="tab-scene"]').click()
+    page.locator('#ai-prompt').fill('測試室內設計')
+    page.locator('#ai-layout-btn').click()
+    _wait_for_pending(page, '__fox3dPendingLayout', 1)
+    page.locator('#scene-tabs [data-scene-id]').nth(1).click()
+    selected = page.locator('#scene-name').input_value()
+    pending[0].fulfill(json={'id': 'late', 'name': '過期設計', 'props': []})
+    page.wait_for_function('() => window.__layoutRead === true')
+    assert page.locator('#scene-name').input_value() == selected
+
+
+def test_batch_submission_response_after_scene_switch_does_not_take_over(
+    admin_page: Page, admin_server: dict[str, Any]
+) -> None:
+    page = admin_page
+    pending: list[Route] = []
+    page.expose_function('__fox3dPendingSubmitScene', lambda: len(pending))
+    page.route('**/api/ecommerce-scenes/batches', lambda route: pending.append(route))
+    open_studio(page, admin_server)
+    page.locator('#blender-matrix-btn').click()
+    _wait_for_pending(page, '__fox3dPendingSubmitScene', 1)
+    page.locator('[data-tab="tab-scene"]').click()
+    page.locator('#scene-tabs [data-scene-id]').nth(1).click()
+    pending[0].fulfill(json=_history_batch(1))
+    page.wait_for_function("() => !document.querySelector('#blender-matrix-btn').disabled")
+    assert '已完成' not in page.locator('#blender-batch-status').inner_text()

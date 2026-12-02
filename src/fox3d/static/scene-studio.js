@@ -2,10 +2,22 @@
 (() => {
   const $ = id => document.getElementById(id);
   const tenant = 'sonaqueen-home';
-  const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  function node(tag, cls, text) {
+    const el = document.createElement(tag);
+    if (cls) el.className = cls;
+    if (text != null) el.textContent = text;
+    return el;
+  }
+  function button(cls, text, key, value) {
+    const el = node('button', cls, text);
+    el.type = 'button';
+    el.dataset[key] = value;
+    return el;
+  }
   // Server labels still carry emoji prefixes for older pages; the studio UI renders plain text.
   const stripEmoji = s => String(s ?? '').replace(/[\u{1F300}-\u{1FAFF}\u{2600}-\u{27BF}\u{FE0F}\u{200D}]/gu, '').replace(/^\s+/, '').trim();
 
+  let sceneToken = 0;
   let state = {
     overview: null,
     cabinet: null,
@@ -71,9 +83,8 @@
 
   function renderCabinetPresets() {
     const presets = state.overview?.cabinetPresets || [];
-    $('cabinet-presets').innerHTML = presets.map(p =>
-      `<button type="button" class="chip-btn ${state.cabinet?.id === p.id ? 'active' : ''}" data-preset="${esc(p.id)}">${esc(p.label)}</button>`
-    ).join('');
+    $('cabinet-presets').replaceChildren(...presets.map(p =>
+      button(`chip-btn ${state.cabinet?.id === p.id ? 'active' : ''}`, p.label, 'preset', p.id)));
     $('cabinet-presets').querySelectorAll('[data-preset]').forEach(btn => {
       btn.addEventListener('click', () => {
         const found = presets.find(x => x.id === btn.dataset.preset);
@@ -89,18 +100,17 @@
 
   function renderThemes() {
     const themes = state.overview?.styleThemes || [];
-    $('theme-cards').innerHTML = themes.map(t => {
-      const active = state.cabinet?.themeId === t.id ? 'active' : '';
-      const swatches = [t.carcassHex, ...(t.doorPaletteHex || []).slice(0, 2)].map(h =>
-        `<span class="swatch" data-color="${esc(h)}"></span>`
-      ).join('');
-      return `<button type="button" class="theme-card ${active}" data-theme="${esc(t.id)}">
-        <span class="swatches">${swatches}</span>
-        <span>${esc(t.label)}</span>
-      </button>`;
-    }).join('');
-    // CSP forbids inline style attributes; colours go through the CSSOM instead.
-    $('theme-cards').querySelectorAll('.swatch[data-color]').forEach(el => { el.style.background = el.dataset.color; });
+    $('theme-cards').replaceChildren(...themes.map(t => {
+      const el = button(`theme-card ${state.cabinet?.themeId === t.id ? 'active' : ''}`, null, 'theme', t.id);
+      const swatches = node('span', 'swatches');
+      [t.carcassHex, ...(t.doorPaletteHex || []).slice(0, 2)].forEach(color => {
+        const swatch = node('span', 'swatch');
+        if (/^#[0-9a-f]{3}([0-9a-f]{3})?$/i.test(String(color))) swatch.style.background = color;
+        swatches.append(swatch);
+      });
+      el.append(swatches, node('span', '', t.label));
+      return el;
+    }));
     $('theme-cards').querySelectorAll('[data-theme]').forEach(btn => {
       btn.addEventListener('click', () => {
         state.cabinet.themeId = btn.dataset.theme;
@@ -114,28 +124,28 @@
     const cols = state.cabinet?.columns || [];
     const modeLabel = { DOOR: '🚪 門片', OPEN: '📂 開放格', DRAWER: '🗄️ 雙抽屜' };
     const nextMode = { DOOR: 'OPEN', OPEN: 'DRAWER', DRAWER: 'DOOR' };
-    $('columns-editor').innerHTML = cols.map((col, cIdx) => {
-      const rows = Number(col.rows || 3);
+    $('columns-editor').replaceChildren(...cols.map((col, cIdx) => {
+      const rows = Math.max(1, Math.min(6, Number(col.rows) || 3));
       while (col.cells.length < rows) col.cells.push({ mode: 'DOOR' });
       col.cells = col.cells.slice(0, rows);
-      const cellsHtml = col.cells.map((cell, rIdx) =>
-        `<button type="button" class="cell-btn mode-${esc(cell.mode)}" data-col="${cIdx}" data-row="${rIdx}">
-          第 ${rIdx + 1} 層 · ${modeLabel[cell.mode] || cell.mode}
-        </button>`
-      ).join('');
-      return `<div class="col-card">
-        <div class="col-card-head">
-          <span>第 ${cIdx + 1} 欄櫃體</span>
-          <span>${Math.round(col.widthMm)}×${Math.round(col.heightMm)}</span>
-        </div>
-        <div class="col-inputs">
-          <label>寬(mm)<input type="number" min="240" max="900" step="10" value="${Number(col.widthMm)}" data-col-w="${cIdx}"></label>
-          <label>高(mm)<input type="number" min="300" max="2100" step="50" value="${Number(col.heightMm)}" data-col-h="${cIdx}"></label>
-          <label>層數<input type="number" min="1" max="6" step="1" value="${rows}" data-col-r="${cIdx}"></label>
-        </div>
-        <div class="cell-stack">${cellsHtml}</div>
-      </div>`;
-    }).join('');
+      const card = node('div', 'col-card');
+      const head = node('div', 'col-card-head');
+      head.append(node('span', '', `第 ${cIdx + 1} 欄櫃體`), node('span', '', `${Math.round(col.widthMm)}×${Math.round(col.heightMm)}`));
+      const inputs = node('div', 'col-inputs');
+      [['寬(mm)', 'colW', col.widthMm, 240, 900, 10], ['高(mm)', 'colH', col.heightMm, 300, 2100, 50], ['層數', 'colR', rows, 1, 6, 1]].forEach(([label, key, value, min, max, step]) => {
+        const wrapper = node('label', '', label);
+        const input = node('input');
+        input.type = 'number'; input.min = min; input.max = max; input.step = step; input.value = value; input.dataset[key] = cIdx;
+        wrapper.append(input); inputs.append(wrapper);
+      });
+      const stack = node('div', 'cell-stack');
+      col.cells.forEach((cell, rIdx) => {
+        const mode = Object.hasOwn(modeLabel, cell.mode) ? cell.mode : 'DOOR';
+        const el = button(`cell-btn mode-${mode}`, `第 ${rIdx + 1} 層 · ${modeLabel[cell.mode] || cell.mode}`, 'col', cIdx);
+        el.dataset.row = rIdx; stack.append(el);
+      });
+      card.append(head, inputs, stack); return card;
+    }));
 
     $('columns-editor').querySelectorAll('[data-col-w]').forEach(inp => {
       inp.addEventListener('change', () => {
@@ -216,18 +226,25 @@
   function renderSceneTabs() {
     const scenes = state.overview?.scenes || [];
     const box = $('scene-tabs');
-    box.innerHTML = scenes.map(s => {
+    box.replaceChildren(...scenes.map(s => {
+      const el = button(`scene-card ${state.currentScene?.id === s.id ? 'active' : ''}`, null, 'sceneId', s.id);
+      el.title = s.name;
+      const img = node('img');
       const thumb = sceneThumb(s, 240, 160);
-      return `<button type="button" class="scene-card ${state.currentScene?.id === s.id ? 'active' : ''}" data-scene-id="${esc(s.id)}" title="${esc(s.name)}">
-        ${thumb ? `<img src="${thumb}" alt="${esc(s.name)}">` : '<img alt="">'}
-        <span>${esc(s.name)}<em>${esc(s.category || '')}${s.builtin ? '' : ' · 自訂'}</em></span>
-      </button>`;
-    }).join('');
+      if (thumb) img.src = thumb;
+      img.alt = s.name || '';
+      const label = node('span', '', s.name);
+      label.append(node('em', '', `${s.category || ''}${s.builtin ? '' : ' · 自訂'}`));
+      el.append(img, label); return el;
+    }));
     const peek = $('scene-peek');
     box.querySelectorAll('[data-scene-id]').forEach(btn => {
       const scene = scenes.find(x => x.id === btn.dataset.sceneId);
       btn.addEventListener('click', () => {
         if (!scene) return;
+        ++sceneToken;
+        ++batchToken;
+        clearTimeout(state.pollTimer);
         state.currentScene = clone(scene);
         state.selectedTarget = { kind: 'cabinet', index: -1 };
         syncSceneInputsFromState();
@@ -274,9 +291,7 @@
 
   function renderPropPalette() {
     const props = state.overview?.propCatalog || [];
-    $('prop-palette').innerHTML = props.map(p =>
-      `<button type="button" class="chip-btn" data-add-prop="${esc(p.type)}">＋ ${esc(stripEmoji(p.label))}</button>`
-    ).join('');
+    $('prop-palette').replaceChildren(...props.map(p => button('chip-btn', `＋ ${stripEmoji(p.label)}`, 'addProp', p.type)));
     $('prop-palette').querySelectorAll('[data-add-prop]').forEach(btn => {
       btn.addEventListener('click', () => {
         const tpl = props.find(x => x.type === btn.dataset.addProp);
@@ -313,22 +328,18 @@
     const curSofa = curProps.find(p => p.type === 'SOFA');
     const isProcSofa = curSofa && !curSofa.glbPath;
 
-    const procCard = `<button type="button" class="ph-card ${isProcSofa ? 'active' : ''}" data-ph-proc="SOFA">
-        <div class="ph-icon">🛋</div>
-        <strong>程序式皺褶布沙發</strong>
-        <span>可自由改色＋立體滾邊</span>
-      </button>`;
-
+    const procCard = button(`ph-card ${isProcSofa ? 'active' : ''}`, null, 'phProc', 'SOFA');
+    procCard.append(node('div', 'ph-icon', '🛋'), node('strong', '', '程序式皺褶布沙發'), node('span', '', '可自由改色＋立體滾邊'));
     const modelCards = models.map(m => {
       const active = curProps.some(p => p.glbPath && p.glbPath === m.glbPath);
-      return `<button type="button" class="ph-card ${active ? 'active' : ''}" data-ph-id="${esc(m.assetId)}">
-          <img src="${esc(m.thumbUrl)}" alt="${esc(m.shortLabel || m.assetId)}" loading="lazy">
-          <strong>${esc(m.shortLabel || m.assetId)}</strong>
-          <span>Poly Haven 2K</span>
-        </button>`;
-    }).join('');
-
-    box.innerHTML = procCard + modelCards;
+      const el = button(`ph-card ${active ? 'active' : ''}`, null, 'phId', m.assetId);
+      const img = node('img');
+      img.src = `/api/ecommerce-scenes/polyhaven-thumb/${encodeURIComponent(m.assetId)}`;
+      img.alt = m.shortLabel || m.assetId; img.loading = 'lazy';
+      el.append(img, node('strong', '', m.shortLabel || m.assetId), node('span', '', 'Poly Haven 2K'));
+      return el;
+    });
+    box.replaceChildren(procCard, ...modelCards);
 
     box.querySelectorAll('[data-ph-proc]').forEach(btn => {
       btn.addEventListener('click', () => {
@@ -390,9 +401,7 @@
   function renderCameraPills() {
     const views = state.overview?.cameraViews || [];
     const curView = $('scene-view').value || 'THREE_QUARTER';
-    $('camera-quick-pills').innerHTML = views.map(v =>
-      `<button type="button" class="chip-btn ${curView === v.id ? 'active' : ''}" data-cam-view="${esc(v.id)}">${esc(v.label)}</button>`
-    ).join('');
+    $('camera-quick-pills').replaceChildren(...views.map(v => button(`chip-btn ${curView === v.id ? 'active' : ''}`, v.label, 'camView', v.id)));
     $('camera-quick-pills').querySelectorAll('[data-cam-view]').forEach(btn => {
       btn.addEventListener('click', () => {
         $('scene-view').value = btn.dataset.camView;
@@ -965,7 +974,9 @@
     }, { passive: false });
   }
 
+  let previewToken = 0;
   async function refreshPreviewPlan() {
+    const token = ++previewToken;
     if (!state.cabinet || !state.currentScene) return;
     try {
       const res = await api('/api/ecommerce-scenes/preview-plan', {
@@ -976,6 +987,7 @@
           view: $('scene-view').value || 'THREE_QUARTER'
         })
       });
+      if (token !== previewToken) return;
       state.previewPlan = res;
       drawFloorplan();
       renderLive3DScene($('scene3d-canvas'), state.currentScene, res.cabinetSpec, $('scene-view').value || 'THREE_QUARTER', state.camOrbit);
@@ -985,7 +997,7 @@
         renderSceneTabs();
       }
     } catch (e) {
-      notify(e.message, true);
+      if (token === previewToken) notify(e.message, true);
     }
   }
 
@@ -995,26 +1007,13 @@
     const themes = state.overview?.styleThemes || [];
     const views = state.overview?.cameraViews || [];
 
-    $('matrix-scenes-list').innerHTML = scenes.map((s, idx) =>
-      `<label class="check-item">
-        <input type="checkbox" name="mat-scene" value="${esc(s.id)}" ${idx < 3 ? 'checked' : ''}>
-        <span>${esc(s.name)}</span>
-      </label>`
-    ).join('');
-
-    $('matrix-themes-list').innerHTML = themes.map((t, idx) =>
-      `<label class="check-item">
-        <input type="checkbox" name="mat-theme" value="${esc(t.id)}" ${idx < 2 ? 'checked' : ''}>
-        <span>${esc(t.label)}</span>
-      </label>`
-    ).join('');
-
-    $('matrix-views-list').innerHTML = views.map((v, idx) =>
-      `<label class="check-item">
-        <input type="checkbox" name="mat-view" value="${esc(v.id)}" ${idx === 0 ? 'checked' : ''}>
-        <span>${esc(v.label)}</span>
-      </label>`
-    ).join('');
+    [[scenes, 'matrix-scenes-list', 'mat-scene', 3, 'name'], [themes, 'matrix-themes-list', 'mat-theme', 2, 'label'], [views, 'matrix-views-list', 'mat-view', 1, 'label']].forEach(([items, id, name, checked, label]) => {
+      $(id).replaceChildren(...items.map((item, idx) => {
+        const wrapper = node('label', 'check-item');
+        const input = node('input'); input.type = 'checkbox'; input.name = name; input.value = item.id; input.checked = idx < checked;
+        wrapper.append(input, node('span', '', item[label])); return wrapper;
+      }));
+    });
 
     document.querySelectorAll('input[name="mat-scene"], input[name="mat-theme"], input[name="mat-view"]').forEach(cb => {
       cb.addEventListener('change', updateMatrixFormula);
@@ -1066,24 +1065,21 @@
           renderLive3DScene(offCanvas, scfg, state.previewPlan.cabinetSpec, vid, { yawOffset: 0, pitchOffset: 0, zoom: 1.0 }, tcfg);
           const dataUrl = offCanvas.toDataURL('image/png');
           const fileName = `${state.cabinet.sku || 'cabinet'}_${sid}_${tid}_${vid}.png`;
-          cards.push(`<article class="gallery-card">
-            <img src="${dataUrl}" alt="${esc(scfg.name)}">
-            <div class="gallery-card-body">
-              <strong>#${count} · ${esc(scfg.name)}</strong>
-              <span>配色：${esc(tcfg?.label || tid)}</span>
-              <span>視角：${esc(vcfg?.label || vid)}</span>
-              <div class="gallery-links">
-                <a href="${dataUrl}" download="${esc(fileName)}">⬇ 下載高畫質 PNG</a>
-              </div>
-            </div>
-          </article>`);
+          const card = node('article', 'gallery-card');
+          const img = node('img'); img.src = dataUrl; img.alt = scfg.name;
+          const body = node('div', 'gallery-card-body');
+          const links = node('div', 'gallery-links');
+          const link = node('a', '', '⬇ 下載高畫質 PNG'); link.href = dataUrl; link.download = fileName;
+          links.append(link);
+          body.append(node('strong', '', `#${count} · ${scfg.name}`), node('span', '', `配色：${tcfg?.label || tid}`), node('span', '', `視角：${vcfg?.label || vid}`), links);
+          card.append(img, body); cards.push(card);
         });
       });
     });
 
     $('instant-gallery-wrap').hidden = false;
     $('instant-gallery-meta').textContent = `已完成 ${count} 張 720×720 電商情境圖`;
-    $('instant-gallery').innerHTML = cards.join('');
+    $('instant-gallery').replaceChildren(...cards);
     notify(`已即時生成 ${count} 張 3D 草圖，可預覽或下載 PNG。`);
   }
 
@@ -1107,6 +1103,8 @@
   async function submitBatch(body, { single = false } = {}) {
     if (batchSubmitting) throw new Error("批次送出中，請稍候");
     batchSubmitting = true;
+    const sceneAtSubmit = sceneToken;
+    const batchAtSubmit = batchToken;
     try {
       const key = crypto.randomUUID ? crypto.randomUUID() : Array.from(crypto.getRandomValues(new Uint8Array(16)), byte => byte.toString(16).padStart(2, '0')).join('');
       const payload = JSON.stringify({ ...body, idempotencyKey: key });
@@ -1117,6 +1115,12 @@
         if (!(e instanceof TypeError)) throw e;
         batch = await api('/api/ecommerce-scenes/batches', { method: 'POST', body: payload });
       }
+      if (sceneAtSubmit !== sceneToken || batchAtSubmit !== batchToken) {
+        state.batches = upsertBatch(state.batches, batch);
+        renderBatchPicker();
+        return batch;
+      }
+      ++batchToken;
       state.activeBatchId = batch.batchId;
       state.singleBatchId = single ? batch.batchId : null;
       state.batches = upsertBatch(state.batches, batch);
@@ -1259,8 +1263,9 @@
       if (batch.state === 'interrupted') return { cls: 'is-failed', text: '已中斷' };
       return { cls: 'is-failed', text: `失敗：${item.error || '未完成'}` };
     }
-    if (item.aiState === 'failed') return { cls: 'is-failed', text: `AI 實景失敗：${item.aiError || ''}（光追圖仍可用）` };
-    if (item.aiState === 'partial') return { cls: 'is-done', text: '完成（部分 AI 變化失敗）' };
+    if (['failed', 'blocked', 'mock'].includes(String(item.aiState || '').toLowerCase())) return { cls: 'is-failed', text: `AI 實景失敗：${item.aiError || item.aiState}（光追圖仍可用）` };
+    if (item.aiState === 'partial') return { cls: 'is-failed', text: '部分 AI 變化失敗' };
+    if ((item.aiVariants || []).some(v => ['failed', 'blocked', 'mock'].includes(String(v.state || '').toLowerCase()))) return { cls: 'is-failed', text: '部分 AI 變化失敗' };
     const where = item.blenderEngine === 'fleet' ? '艦隊' : (item.blenderEngine === 'local' ? '本機' : '');
     const meta = item.renderTimeSec ? ` · ${where}Blender ${item.renderTimeSec}s ${item.device || ''}` : (where ? ` · ${where}光追` : '');
     return { cls: 'is-done', text: `完成${meta}` };
@@ -1390,7 +1395,7 @@
       if (source.state !== 'succeeded') {
         const loading = document.createElement('div');
         loading.className = 'photoreal-loading';
-        loading.textContent = source.state === 'failed' ? `失敗：${source.note || ''}` : (source.note || 'GPU 艦隊處理中…');
+        loading.textContent = ['failed', 'blocked', 'mock'].includes(String(source.state || '').toLowerCase()) ? `失敗：${source.note || source.state}` : (source.note || 'GPU 艦隊處理中…');
         block.append(loading);
       } else {
         const img = document.createElement('img');
@@ -1451,7 +1456,10 @@
     if (st === 'interrupted') {
       return { state: 'interrupted', label: '已中斷', badgeCls: 'badge bad' };
     }
-    if (st === 'failed' || failed > 0 || st !== 'completed') {
+    const aiFailed = (b?.items || []).some(item =>
+      ['failed', 'blocked', 'mock', 'partial'].includes(String(item.aiState || '').toLowerCase()) ||
+      (item.aiVariants || []).some(v => ['failed', 'blocked', 'mock'].includes(String(v.state || '').toLowerCase())));
+    if (st === 'failed' || failed > 0 || aiFailed || st !== 'completed') {
       return { state: 'failed', label: '失敗', badgeCls: 'badge bad' };
     }
     return { state: 'completed', label: '已完成', badgeCls: 'badge ok', summaryLabel: `完成 ${succeeded}/${total}` };
@@ -1533,6 +1541,7 @@
       }
       if (state.activeBatchId === snap.batchId) {
         clearTimeout(state.pollTimer);
+        ++batchToken;
         state.activeBatchId = null;
         state.lastBatch = null;
         rememberBatch('');
@@ -1719,14 +1728,17 @@
     }
   }
 
+  let batchToken = 0;
   async function showBatch(batchId) {
     if (!batchId) return;
     clearTimeout(state.pollTimer);
+    const token = ++batchToken;
     state.activeBatchId = batchId;
     state.singleBatchId = null;
     rememberBatch(batchId);
     try {
       const batch = await api(`/api/ecommerce-scenes/batches/${encodeURIComponent(batchId)}`);
+      if (token !== batchToken || state.activeBatchId !== batchId) return;
       state.batches = upsertBatch(state.batches, batch);
       if (state.historyItems.some(b => b.batchId === batchId)) {
         state.historyItems = state.historyItems.map(b => (b.batchId === batchId ? batch : b));
@@ -1736,7 +1748,7 @@
       renderBlenderBatch(batch);
       if (batch.state === 'running') pollBlenderBatch(batch.batchId);
     } catch (e) {
-      notify(e.message, true);
+      if (token === batchToken && state.activeBatchId === batchId) notify(e.message, true);
     }
   }
 
@@ -1772,9 +1784,11 @@
   }
 
   async function pollBlenderBatch(batchId) {
+    const token = batchToken;
     clearTimeout(state.pollTimer);
     try {
       const batch = await api(`/api/ecommerce-scenes/batches/${encodeURIComponent(batchId)}`);
+      if (token !== batchToken || state.activeBatchId !== batchId) return;
       state.batches = (state.batches || []).map(b => (b.batchId === batch.batchId ? batch : b));
       if (batch.state !== 'running') {
         renderBatchPicker();
@@ -1787,12 +1801,12 @@
         state.pollTimer = setTimeout(() => pollBlenderBatch(batchId), 2500);
       } else {
         const aiCount = (batch.items || []).reduce((n, it) => n + (it.aiVariants || []).filter(v => v.state === 'succeeded').length, 0);
-        const success = batch.state === 'completed' && !batch.failed;
+        const success = batch.state === 'completed' && !batch.failed && !(batch.items || []).some(it => ['failed', 'blocked', 'mock', 'partial'].includes(String(it.aiState || '').toLowerCase()) || (it.aiVariants || []).some(v => ['failed', 'blocked', 'mock'].includes(String(v.state || '').toLowerCase())));
         notify(success ? `批次完成：${batch.succeeded}/${batch.total} 組光追圖${aiCount ? `、${aiCount} 張地端 AI 實景` : ''}。` : (batch.state === 'cancelled' ? '批次已取消。' : '批次失敗或已中斷。'), !success);
         refreshEngineStatus();
       }
     } catch (e) {
-      notify(e.message, true);
+      if (token === batchToken && state.activeBatchId === batchId) notify(e.message, true);
     }
   }
 
@@ -1894,6 +1908,9 @@
     });
 
     $('new-scene-btn').addEventListener('click', () => {
+      ++sceneToken;
+      ++batchToken;
+      clearTimeout(state.pollTimer);
       state.currentScene = {
         id: 'SCENE_CUSTOM_' + Date.now().toString(36).toUpperCase(),
         name: '我的自訂電商場景',
@@ -1918,7 +1935,10 @@
     });
 
     $('save-scene-btn').addEventListener('click', async () => {
-      if (!state.currentScene) return;
+      const btn = $('save-scene-btn');
+      if (!state.currentScene || btn.disabled) return;
+      btn.disabled = true;
+      const token = sceneToken;
       try {
         const payload = clone(state.currentScene);
         if (payload.builtin) {
@@ -1932,21 +1952,28 @@
         });
         const ov = await api('/api/ecommerce-scenes/overview');
         state.overview = ov;
+        if (token !== sceneToken) return;
+        ++sceneToken;
         state.currentScene = clone(saved);
         syncSceneInputsFromState();
         renderMatrixChecklists();
         notify(`已儲存場景「${saved.name}」，步驟 3 的場景清單已同步。`);
       } catch (e) {
         notify(e.message, true);
-      }
+      } finally { btn.disabled = false; }
     });
 
     $('delete-scene-btn').addEventListener('click', async () => {
-      if (!state.currentScene || state.currentScene.builtin) return;
+      const btn = $('delete-scene-btn');
+      if (!state.currentScene || state.currentScene.builtin || btn.disabled) return;
+      btn.disabled = true;
+      const token = sceneToken;
       try {
         await api(`/api/ecommerce-scenes/scenes/${encodeURIComponent(state.currentScene.id)}`, { method: 'DELETE' });
         const ov = await api('/api/ecommerce-scenes/overview');
         state.overview = ov;
+        if (token !== sceneToken) return;
+        ++sceneToken;
         state.currentScene = clone(ov.scenes[0]);
         syncSceneInputsFromState();
         renderMatrixChecklists();
@@ -1954,7 +1981,7 @@
         notify('已刪除自訂場景。');
       } catch (e) {
         notify(e.message, true);
-      }
+      } finally { btn.disabled = false; }
     });
 
     $('reset-cam-btn').addEventListener('click', () => {
@@ -2004,7 +2031,11 @@
       $('upload-glb-btn').addEventListener('click', () => $('upload-glb-input').click());
       $('upload-glb-input').addEventListener('change', async (ev) => {
         const file = ev.target.files && ev.target.files[0];
-        if (!file || !state.currentScene) return;
+        const btn = $('upload-glb-btn');
+        if (!file || !state.currentScene || btn.disabled) return;
+        const token = sceneToken;
+        btn.disabled = true;
+        ev.target.disabled = true;
         try {
           notify(`正在匯入 3D 家具模型「${file.name}」…`);
           const reader = new FileReader();
@@ -2017,6 +2048,7 @@
             method: 'POST',
             body: JSON.stringify({ filename: file.name, dataBase64 })
           });
+          if (token !== sceneToken) return;
           state.currentScene.props = state.currentScene.props || [];
           state.currentScene.props.push({
             id: res.propId,
@@ -2041,6 +2073,8 @@
           notify(err.message, true);
         } finally {
           ev.target.value = '';
+          ev.target.disabled = false;
+          btn.disabled = false;
         }
       });
     }
@@ -2052,20 +2086,31 @@
     $('ai-variants').addEventListener('change', updateMatrixFormula);
     if ($('blender-engine')) {
       $('blender-engine').addEventListener('change', async () => {
+        const input = $('blender-engine');
+        if (input.disabled) return;
+        input.disabled = true;
         try {
           await api('/api/ecommerce-scenes/ai-settings', { method: 'POST', body: JSON.stringify({ blenderEngine: $('blender-engine').value }) });
           refreshEngineStatus();
         } catch (e) { notify(`儲存光追引擎失敗：${e.message}`, true); }
+        finally { input.disabled = false; }
       });
     }
     ['ai-variation', 'ai-upsample', 'ai-pin-product'].forEach(id => {
       $(id).addEventListener('change', async () => {
+        const input = $(id);
+        if (input.disabled) return;
+        input.disabled = true;
         try {
           await api('/api/ecommerce-scenes/ai-settings', { method: 'POST', body: JSON.stringify({ aiVariation: $('ai-variation').value, aiUpsample: $('ai-upsample').checked, aiPinProduct: $('ai-pin-product').checked, aiVariants: Number($('ai-variants').value || 2) }) });
-        } catch (e) { /* keep UI value; surfaced on save */ }
+        } catch (e) { notify(e.message, true); }
+        finally { input.disabled = false; }
       });
     });
     $('fleet-settings-save').addEventListener('click', async () => {
+      const btn = $('fleet-settings-save');
+      if (btn.disabled) return;
+      btn.disabled = true;
       const payload = {
         fleetApiUrl: $('fleet-url').value.trim(),
         publicBaseUrl: $('public-base-url').value.trim(),
@@ -2085,6 +2130,8 @@
         refreshEngineStatus();
       } catch (e) {
         notify(e.message, true);
+      } finally {
+        btn.disabled = false;
       }
     });
     const delegateGallery = root => {
@@ -2130,13 +2177,17 @@
           if (!window.confirm('確定取消此批次？')) return;
           const path = `/api/ecommerce-scenes/batches/${encodeURIComponent(batchId)}/cancel`;
           const result = await api(path, { method: 'POST' });
+          if (state.activeBatchId === batchId) { ++batchToken; clearTimeout(state.pollTimer); }
           state.batches = upsertBatch(state.batches, result);
           if (state.historyItems.some(b => b.batchId === batchId)) {
             state.historyItems = state.historyItems.map(b => (b.batchId === batchId ? result : b));
           }
           renderBatchPicker();
           renderBatchHistory();
-          if (state.activeBatchId === batchId) renderBlenderBatch(result);
+          if (state.activeBatchId === batchId) {
+            renderBlenderBatch(result);
+            if (result.state === 'running') pollBlenderBatch(batchId);
+          }
         } catch (e) {
           notify(e.message, true);
         } finally {
@@ -2217,19 +2268,10 @@
       $('blender-pill').textContent = ov.blenderAvailable ? 'Blender 已連線' : 'Blender 未偵測（可用即時 3D 草圖）';
       $('blender-pill').className = `pill ${ov.blenderAvailable ? 'ok' : 'warn'}`;
 
-      $('scene-lighting').innerHTML = (ov.lightingPresets || []).map(l =>
-        `<option value="${esc(l.id)}">${esc(stripEmoji(l.label))}</option>`
-      ).join('');
-      $('scene-view').innerHTML = (ov.cameraViews || []).map(v =>
-        `<option value="${esc(v.id)}">${esc(v.label)}</option>`
-      ).join('');
-      $('ai-style-select').innerHTML = (ov.aiStylePresets || []).map(p =>
-        `<option value="${esc(p.id)}">${esc(stripEmoji(p.label))}</option>`
-      ).join('');
-      if ($('sel-ph-model') && ov.polyhavenModels) {
-        $('sel-ph-model').innerHTML = '<option value="">預設（程序式高模）</option>' +
-          ov.polyhavenModels.map(m => `<option value="${esc(m.glbPath)}">${esc(stripEmoji(m.label))}</option>`).join('');
-      }
+      [['scene-lighting', ov.lightingPresets || [], true], ['scene-view', ov.cameraViews || [], false], ['ai-style-select', ov.aiStylePresets || [], true]].forEach(([id, entries, strip]) => {
+        $(id).replaceChildren(...entries.map(entry => new Option(strip ? stripEmoji(entry.label) : entry.label, entry.id)));
+      });
+      if ($('sel-ph-model')) $('sel-ph-model').replaceChildren(new Option('預設（程序式高模）', ''), ...(ov.polyhavenModels || []).map(m => new Option(stripEmoji(m.label), m.glbPath)));
 
       state.cabinet = clone(ov.cabinetPresets[1] || ov.cabinetPresets[0]);
       state.cabinet.name = '收納王妃雙併六格組合櫃';
@@ -2286,7 +2328,7 @@
       const s = await api('/api/ecommerce-scenes/ai-settings');
       state.aiSettings = s;
       const provider = s.provider || 'local';
-      const rad = document.querySelector(`input[name="ai-provider"][value="${provider}"]`);
+      const rad = [...document.querySelectorAll('input[name="ai-provider"]')].find(input => input.value === provider);
       if (rad) rad.checked = true;
       updateAiProviderVisibility(provider);
       $('ai-local-url').value = s.localBaseUrl || '';
@@ -2318,17 +2360,20 @@
     }
   }
 
+  let engineSaving = false;
   function renderEngineCards() {
     const box = $('ai-engine-cards');
     if (!box) return;
-    box.innerHTML = (state.engines || []).map(e =>
-      `<button type="button" class="engine-card ${state.aiEngine === e.id ? 'active' : ''}" data-engine="${esc(e.id)}">
-        <span class="radio-dot"></span>
-        <span><strong>${esc(e.label)}</strong><span>${esc(e.description)}</span></span>
-      </button>`
-    ).join('');
+    box.replaceChildren(...(state.engines || []).map(e => {
+      const el = button(`engine-card ${state.aiEngine === e.id ? 'active' : ''}`, null, 'engine', e.id);
+      el.disabled = engineSaving;
+      const details = node('span'); details.append(node('strong', '', e.label), node('span', '', e.description));
+      el.append(node('span', 'radio-dot'), details); return el;
+    }));
     box.querySelectorAll('[data-engine]').forEach(btn => {
       btn.addEventListener('click', async () => {
+        if (engineSaving) return;
+        engineSaving = true;
         state.aiEngine = btn.dataset.engine;
         renderEngineCards();
         updateMatrixFormula();
@@ -2336,6 +2381,9 @@
           await api('/api/ecommerce-scenes/ai-settings', { method: 'POST', body: JSON.stringify({ imageEngine: state.aiEngine }) });
         } catch (e) {
           notify(e.message, true);
+        } finally {
+          engineSaving = false;
+          renderEngineCards();
         }
       });
     });
@@ -2381,7 +2429,8 @@
         sub = '展開下方「GPU 艦隊連線設定」貼上金鑰；或改用內建合成。';
       }
       box.classList.add(cls);
-      text.innerHTML = `${esc(main)}${sub ? `<small>${esc(sub)}</small>` : ''}`;
+      text.replaceChildren(document.createTextNode(main));
+      if (sub) text.append(node('small', '', sub));
       renderBlenderEngineStatus(st.blender);
       pill.textContent = st.ready ? '地端 AI 就緒' : (st.reachable ? '地端 AI 待設定' : '地端 AI 離線');
       pill.className = `pill ${cls}`;
@@ -2395,7 +2444,8 @@
 
   async function previewAiPrompt(polish) {
     const btn = polish ? $('ai-prompt-polish-btn') : $('ai-prompt-preview-btn');
-    if (!state.currentScene) return;
+    if (!state.currentScene || btn.disabled) return;
+    const token = sceneToken;
     btn.disabled = true;
     const oldLabel = btn.textContent;
     if (polish) btn.textContent = '地端 LLM 擴寫中…';
@@ -2413,6 +2463,7 @@
           polish: Boolean(polish)
         })
       });
+      if (token !== sceneToken) return;
       $('ai-final-prompt').value = res.prompt;
       $('ai-final-prompt-wrap').hidden = false;
       if (polish) {
@@ -2437,7 +2488,7 @@
       const res = await api('/api/ecommerce-scenes/ai-local-models');
       if (res.ok && res.models?.length) {
         const dl = $('ai-local-model-list');
-        if (dl) dl.innerHTML = res.models.map(m => `<option value="${esc(m)}"></option>`).join('');
+        if (dl) dl.replaceChildren(...res.models.map(m => new Option('', m)));
         if ($('ai-local-model') && !$('ai-local-model').value) $('ai-local-model').value = res.models[0];
         notify(`找到模型：${res.models.join(', ')}`);
       } else {
@@ -2452,6 +2503,9 @@
   });
 
   $('ai-key-save').addEventListener('click', async () => {
+    const btn = $('ai-key-save');
+    if (btn.disabled) return;
+    btn.disabled = true;
     const provider = document.querySelector('input[name="ai-provider"]:checked')?.value || 'local';
     const payload = {
       provider,
@@ -2466,6 +2520,8 @@
       refreshAiKeyStatus();
     } catch (e) {
       notify(e.message, true);
+    } finally {
+      btn.disabled = false;
     }
   });
 
@@ -2474,11 +2530,15 @@
     const resultBox = $('ai-result');
     const prompt = $('ai-prompt').value.trim();
     if (!prompt) { notify('請先輸入想要的空間風格。', true); return; }
+    if (btn.disabled) return;
+    const token = sceneToken;
     btn.disabled = true;
     const oldLabel = btn.textContent;
     btn.textContent = 'AI 設計中…（地端 27B 約 1～3 分鐘；改 qwen3:8b 約 30 秒）';
     try {
       const scene = await api('/api/ecommerce-scenes/ai-layout', { method: 'POST', body: JSON.stringify({ prompt, cabinet: state.cabinet }) });
+      if (token !== sceneToken) return;
+      ++sceneToken;
       state.currentScene = scene;
       state.selectedTarget = { kind: 'cabinet', index: -1 };
       syncSceneInputsFromState();
