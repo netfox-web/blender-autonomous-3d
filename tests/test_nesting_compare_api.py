@@ -119,3 +119,27 @@ def test_real_conservation_is_tenant_scoped(tmp_path):
         assert result['ok'] is True
         assert len(result['lots']) == 1
         assert own['lotId'] in str(result) and other['lotId'] not in str(result)
+
+
+@pytest.mark.parametrize(('sheet_grain', 'part_grain', 'rotated'), [
+    ('length', 'length', False), ('length', 'width', True),
+    ('width', 'length', True), ('width', 'width', False),
+])
+def test_sheet_and_part_grain_axes_align(client, body, sheet_grain, part_grain, rotated):
+    body['sheet'].update(length=200, width=200, grain=sheet_grain)
+    body['panels'] = [{'length': 150, 'width': 50, 'grain': part_grain}]
+    result = client.post('/api/nesting/comparisons', json=body).json()
+    for name in ('baseline', 'v3'):
+        placement = result[name]['sheets'][0]['placements'][0]
+        assert placement['rotated'] is rotated
+        assert (placement['w'], placement['h']) == ((50, 150) if rotated else (150, 50))
+
+
+def test_width_grain_rejects_part_that_only_fits_unrotated(client, body):
+    body['sheet'].update(length=200, width=100, grain='width')
+    body['panels'] = [{'length': 150, 'width': 50, 'grain': 'length'}]
+    result = client.post('/api/nesting/comparisons', json=body).json()
+    for name in ('baseline', 'v3'):
+        assert result[name]['unplaceable']
+        assert not result[name]['sheets']
+        assert result[name]['scored']['veto'] is True

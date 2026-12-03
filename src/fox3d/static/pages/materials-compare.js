@@ -30,7 +30,11 @@
     }).catch(function () { if (current === seq) summary.textContent = '守恆摘要載入失敗，請重新載入'; });
   }
   document.getElementById('mt-refresh').addEventListener('click', refresh);
-  document.getElementById('mt-tenant').addEventListener('change', refresh);
+  document.getElementById('mt-tenant').addEventListener('input', function () {
+    comparisonGeneration++;
+    output.textContent = '';
+    refresh();
+  });
   refresh();
   var section = element('section');
   section.style.cssText = 'max-width:100%;min-width:0;overflow-wrap:anywhere';
@@ -48,27 +52,31 @@
     field.style.cssText = 'max-width:100%;box-sizing:border-box';
     label.style.cssText = 'display:block;margin:.5em 0'; label.appendChild(field); section.appendChild(label); fields[entry[0]] = field;
   });
+  var grain = element('select'); grain.setAttribute('aria-label', '板材紋理');
+  [['none', '無紋理'], ['length', '長度方向'], ['width', '寬度方向']].forEach(function (v) { var o = element('option', v[1]); o.value = v[0]; grain.appendChild(o); });
+  var grainLabel = element('label', '板材紋理 '); grainLabel.style.cssText = 'display:block;margin:.5em 0';
+  grainLabel.appendChild(grain); section.appendChild(grainLabel);
   var objective = element('select'); objective.setAttribute('aria-label', '最佳化目標');
   [['multi', '綜合'], ['reusable_offcut', '可再利用餘料']].forEach(function (v) { var o = element('option', v[1]); o.value = v[0]; objective.appendChild(o); });
   section.appendChild(objective);
   var button = element('button', '比較'); button.type = 'button'; section.appendChild(button);
   var output = element('pre'); output.setAttribute('role', 'status'); output.style.cssText = 'white-space:pre-wrap;overflow-wrap:anywhere;max-width:100%'; section.appendChild(output);
   panel.appendChild(section);
-  var attempt = null;
+  var attempt = null, comparisonGeneration = 0;
   button.addEventListener('click', function () {
     var body;
     try {
-      body = { panels: JSON.parse(input.value), sheet: { length: Number(fields.length.value), width: Number(fields.width.value), thickness: Number(fields.thickness.value) }, kerfMm: Number(fields.kerf.value), seed: fields.seed.value, objective: objective.value };
+      body = { panels: JSON.parse(input.value), sheet: { length: Number(fields.length.value), width: Number(fields.width.value), thickness: Number(fields.thickness.value), grain: grain.value }, kerfMm: Number(fields.kerf.value), seed: fields.seed.value, objective: objective.value };
     } catch (e) { output.textContent = '板件 JSON 格式錯誤'; return; }
-    var pinnedTenant = tenant(), fingerprint = JSON.stringify(body) + pinnedTenant;
+    var pinnedTenant = tenant(), generation = comparisonGeneration, fingerprint = JSON.stringify(body) + pinnedTenant;
     if (!attempt || attempt.fingerprint !== fingerprint) attempt = { fingerprint: fingerprint, key: 'compare-' + Date.now() + '-' + Math.random().toString(36).slice(2) };
     body.idempotencyKey = attempt.key;
     button.disabled = true; output.textContent = '比較中…';
     request('/api/nesting/comparisons', { method: 'POST', body: JSON.stringify(body) }, pinnedTenant).then(function (data) {
-      if (tenant() !== pinnedTenant) { output.textContent = '租戶已變更，請重新比較'; return; }
+      if (generation !== comparisonGeneration || tenant() !== pinnedTenant) return;
       var b = data.baseline, v = data.v3;
       var verdict = v.scored.veto || v.fallbackToBaseline || v.sheetCount > b.sheetCount ? '不可判定 V3 較優' : (v.sheetCount < b.sheetCount ? 'V3 使用較少板材' : '板材數相同');
       output.textContent = verdict + '\n基準：' + JSON.stringify(b, null, 2) + '\nV3：' + JSON.stringify(v, null, 2) + '\n設定雜湊：' + data.configHash;
-    }).catch(function (error) { output.textContent = tenant() === pinnedTenant ? '比較失敗：' + error.message : '租戶已變更，請重新比較'; }).finally(function () { button.disabled = false; });
+    }).catch(function (error) { if (generation === comparisonGeneration && tenant() === pinnedTenant) output.textContent = '比較失敗：' + error.message; }).finally(function () { button.disabled = false; });
   });
 }());
