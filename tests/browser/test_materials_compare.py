@@ -42,3 +42,19 @@ def test_comparison_response_discarded_after_tenant_change(admin_page, admin_ser
     page.get_by_text('租戶已變更，請重新比較').wait_for()
     assert button.is_enabled()
     assert page.get_by_text('V3 使用較少板材').count() == 0
+
+
+def test_failure_and_fallback_are_not_presented_as_success(admin_page, admin_server):
+    page = admin_page
+    page.route('**/api/materials/conservation', lambda route: route.fulfill(json={'ok': False, 'lots': []}))
+    page.route('**/api/nesting/comparisons', lambda route: route.fulfill(json={
+        'baseline': {'sheetCount': 1},
+        'v3': {'sheetCount': 2, 'fallbackToBaseline': True, 'scored': {'veto': False}},
+        'configHash': 'example',
+    }))
+    page.goto(admin_server['base_url'] + '/admin/materials', wait_until='domcontentloaded')
+    page.get_by_text('不守恆：請檢查材料批次').wait_for()
+    page.locator('#tab-nesting').click()
+    page.get_by_role('button', name='比較', exact=True).click()
+    page.get_by_text('不可判定 V3 較優', exact=False).wait_for()
+    assert page.get_by_text('V3 使用較少板材').count() == 0
