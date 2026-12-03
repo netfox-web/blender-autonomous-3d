@@ -63,3 +63,21 @@ def test_catalog_validation_and_hash_conflict(platform):
     platform.retail_fixtures._store_item('fixture-test', {**rec, 'engineeringHash': 'hash-two'}, tenant_id='tenant-a')
     assert client.post(BASE + '/skus', headers=A, json=body).status_code == 409
     assert client.post(BASE + '/releases', headers=A, json={'name': 'x', 'idempotencyKey': 'x', 'skuIds': []}).status_code == 422
+
+
+def test_other_sources_and_assembly(platform):
+    client = TestClient(create_app(platform))
+    for source, factory, id_key in (
+        ('acrylic', platform.acrylic, 'productId'),
+        ('packaging', platform.packaging, 'packageId'),
+    ):
+        sid = source + '-item'
+        factory._store_item(sid, {id_key: sid, 'tenantId': 'tenant-a', 'engineering': {'engineeringHash': 'hash'},
+                                  'instructions': {'steps': ['assemble']}}, tenant_id='tenant-a')
+        payload = {'source': source, 'sourceId': sid}
+        assert client.post(BASE + '/skus', headers=B, json=payload).status_code == 404
+        sku = client.post(BASE + '/skus', headers=A, json=payload).json()
+        result = client.get(BASE + '/skus/' + sku['skuId'] + '/publication', headers=A).json()
+        assert result['publication']['engineeringHash'] == 'hash'
+        assert result['assembly']['label'] == 'PARTIAL'
+        assert result['ar']['label'] == 'PARTIAL' and result['web3d']['label'] == 'STUB'

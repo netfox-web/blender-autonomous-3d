@@ -103,6 +103,7 @@ def catalog_router(provider: Callable[[], Any]) -> APIRouter:
             raise HTTPException(409, "工程版本已變更")
         # Pass only known engineering data; no user paths or artifacts are opened.
         safe: dict[str, Any] = {k: rec[k] for k in ("spec", "engineeringHash", "bom", "bomHash", "parts", "instructions", "instructionsV2", "partLabels") if k in rec}
+        safe["engineeringHash"] = sku["engineeringHash"]
         pack = publication_package(safe, family=sku["family"])
         result = {"label": "DRAFT", "liveMachineControl": False, "publication": pack,
                   "web3d": {**web3d_manifest(twin={}, glb=None), "label": "STUB"},
