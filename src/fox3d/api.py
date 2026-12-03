@@ -1806,6 +1806,9 @@ def create_app(platform: Platform | None = None) -> FastAPI:
         return feature_index(list(request.app.routes))
 
     platform_provider = lambda: platform if platform is not None else get_platform()
+    from fox3d.catalog_api import catalog_router
+
+    app.include_router(catalog_router(platform_provider))
     app.include_router(recipe_router(platform_provider))
     app.include_router(pilot_packing_router(platform_provider))
     app.include_router(pilot_identity_router(platform_provider))
@@ -1814,6 +1817,7 @@ def create_app(platform: Platform | None = None) -> FastAPI:
     app.include_router(pilot_shipping_router(platform_provider))
     app.include_router(mfg_release_router(platform_provider))
     app.include_router(cyclecount_router(platform_provider))
+    app.include_router(__import__("fox3d.nesting_compare_api", fromlist=["comparison_router"]).comparison_router(platform_provider))
     app.include_router(materials_lot_ops_router(platform_provider))
     app.include_router(prototype_router(platform_provider))
     app.include_router(portfolio_router(platform_provider))

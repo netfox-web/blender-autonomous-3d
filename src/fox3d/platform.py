@@ -141,6 +141,9 @@ class Platform:
         self.providers = ProviderRegistry(self.root / "providers")
         self.sandbox = SandboxRegistry()
         self.catalog = CatalogRelease()
+        from fox3d.catalog_api import TenantCatalog
+
+        self.tenant_catalog = TenantCatalog(self.root)
         self.p360 = Product360Engine()
         self.ar = ARExporter()
         self.synthetic = SyntheticFactory()

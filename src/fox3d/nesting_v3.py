@@ -162,7 +162,7 @@ def cut_sequence_manifest(result: dict[str, Any]) -> dict[str, Any]:
 class NestingV3:
     """Multi-start deterministic search with multi-objective scoring. Falls back to baseline."""
 
-    def __init__(self, engine: NestingEngine | None = None, *, max_candidates: int = 8, max_seconds: float = 2.0) -> None:
+    def __init__(self, engine: NestingEngine | None = None, *, max_candidates: int = 8, max_seconds: float | None = 2.0) -> None:
         self.engine = engine or NestingEngine()
         self.registry = NestingStrategyRegistry(self.engine)
         self.max_candidates = max_candidates
@@ -178,7 +178,7 @@ class NestingV3:
         n = 0
         for strat_name in strategies:
             for mode in modes:
-                if n >= self.max_candidates or (time.perf_counter() - started) > self.max_seconds:
+                if n >= self.max_candidates or (self.max_seconds is not None and (time.perf_counter() - started) > self.max_seconds):
                     break
                 ordered = sorted(parts, key=lambda p: _part_sort_key(p, mode, f"{seed}:{mode}:{strat_name}"))
                 kwargs_run = dict(kwargs)
