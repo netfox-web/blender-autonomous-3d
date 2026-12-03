@@ -1805,6 +1805,9 @@ def create_app(platform: Platform | None = None) -> FastAPI:
         return feature_index(list(request.app.routes))
 
     platform_provider = lambda: platform if platform is not None else get_platform()
+    from fox3d.catalog_api import catalog_router
+
+    app.include_router(catalog_router(platform_provider))
     app.include_router(recipe_router(platform_provider))
     app.include_router(pilot_packing_router(platform_provider))
     app.include_router(pilot_batch_router(platform_provider))
