@@ -595,11 +595,9 @@ class NestingEngine:
             if abs(L - W) > 0.5:
                 opts.append((W, L, True))
             return opts
-        # Sheet grain along X (length). Part grain "length" must align L with X.
-        if grain == "length":
-            return [(L, W, False)]
-        if grain == "width":
-            return [(W, L, True)]
+        # Match the part's grain axis to the sheet's X (length) or Y (width) axis.
+        if grain in {"length", "width"} and grain_axis in {"length", "width"}:
+            return [(L, W, False)] if grain == grain_axis else [(W, L, True)]
         return [(L, W, False), (W, L, True)]
 
     def _hits_defect(self, x: float, y: float, w: float, h: float, defects: list[dict[str, Any]] | None) -> bool:
