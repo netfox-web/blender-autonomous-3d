@@ -30,6 +30,7 @@ from fox3d.infra import utcnow, validate_tenant_id
 from fox3d.release import MAX_EVENTS_PER_TENANT
 from fox3d.operator import make_token, require_confirm
 from fox3d.pilot_packing_api import pilot_packing_router
+from fox3d.pilot_identity_api import pilot_identity_router
 from fox3d.pilot_batch_api import pilot_batch_router
 from fox3d.pilot_qc_api import pilot_qc_router
 from fox3d.pilot_shipping_api import pilot_shipping_router
@@ -1807,6 +1808,7 @@ def create_app(platform: Platform | None = None) -> FastAPI:
     platform_provider = lambda: platform if platform is not None else get_platform()
     app.include_router(recipe_router(platform_provider))
     app.include_router(pilot_packing_router(platform_provider))
+    app.include_router(pilot_identity_router(platform_provider))
     app.include_router(pilot_batch_router(platform_provider))
     app.include_router(pilot_qc_router(platform_provider))
     app.include_router(pilot_shipping_router(platform_provider))

@@ -162,12 +162,12 @@ class OperatorShiftService:
             raise PermissionError("tenant isolation: operator")
         return rec
 
-    def open_shift(self, *, tenant_id: str, operator_id: str, station_id: str) -> dict[str, Any]:
+    def open_shift(self, *, tenant_id: str, operator_id: str, station_id: str, shift_id: str | None = None) -> dict[str, Any]:
         op = self.get_operator(operator_id, tenant_id=tenant_id)
         if not op.get("enabled"):
             raise PermissionError("disabled operator")
         rec: dict[str, Any] = {
-            "shiftId": new_id(),
+            "shiftId": shift_id or new_id(),
             "tenantId": tenant_id,
             "operatorId": operator_id,
             "stationId": station_id,
