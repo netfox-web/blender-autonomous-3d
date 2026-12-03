@@ -65,9 +65,10 @@
     body.idempotencyKey = attempt.key;
     button.disabled = true; output.textContent = '比較中…';
     request('/api/nesting/comparisons', { method: 'POST', body: JSON.stringify(body) }, pinnedTenant).then(function (data) {
+      if (tenant() !== pinnedTenant) { output.textContent = '租戶已變更，請重新比較'; return; }
       var b = data.baseline, v = data.v3;
       var verdict = v.scored.veto || v.fallbackToBaseline || v.sheetCount > b.sheetCount ? '不可判定 V3 較優' : (v.sheetCount < b.sheetCount ? 'V3 使用較少板材' : '板材數相同');
       output.textContent = verdict + '\n基準：' + JSON.stringify(b, null, 2) + '\nV3：' + JSON.stringify(v, null, 2) + '\n設定雜湊：' + data.configHash;
-    }).catch(function (error) { output.textContent = '比較失敗：' + error.message; }).finally(function () { button.disabled = false; });
+    }).catch(function (error) { output.textContent = tenant() === pinnedTenant ? '比較失敗：' + error.message : '租戶已變更，請重新比較'; }).finally(function () { button.disabled = false; });
   });
 }());
