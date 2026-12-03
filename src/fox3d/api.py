@@ -1812,6 +1812,7 @@ def create_app(platform: Platform | None = None) -> FastAPI:
     app.include_router(pilot_shipping_router(platform_provider))
     app.include_router(mfg_release_router(platform_provider))
     app.include_router(cyclecount_router(platform_provider))
+    app.include_router(__import__("fox3d.nesting_compare_api", fromlist=["comparison_router"]).comparison_router(platform_provider))
     app.include_router(materials_lot_ops_router(platform_provider))
     app.include_router(prototype_router(platform_provider))
     app.include_router(portfolio_router(platform_provider))
