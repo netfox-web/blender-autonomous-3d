@@ -201,3 +201,12 @@ def test_pilot_floor_tenant_is_frozen_until_reload() -> None:
     assert "opts.tenant || tenant()" in js
     html = _pilot_floor_asset("pilot-floor.html")
     assert 'id="pf-tenant-hint"' in html
+
+
+def test_identity_script_served(client):
+    page = client.get('/admin/pilot-floor')
+    assert '/admin/pages/assets/pilot-floor-identity.js' in page.text
+    script = client.get('/admin/pages/assets/pilot-floor-identity.js')
+    assert script.status_code == 200
+    assert 'textContent' in script.text
+    assert 'innerHTML' not in script.text
