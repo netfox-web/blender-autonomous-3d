@@ -33,10 +33,12 @@
     summary.textContent = `${description}（租戶：${tid}）`;
     dialog.returnValue = '';
     const unlock = () => controls.forEach(c => { c.disabled = false; });
+    let pending = false;
     no.onclick = () => dialog.close();
+    dialog.oncancel = event => { if (pending) event.preventDefault(); };
     dialog.onclose = unlock;
     yes.onclick = async () => {
-      yes.disabled = no.disabled = true;
+      pending = true; yes.disabled = no.disabled = true;
       try {
         await request(path, {method: 'POST', body: snapshot}, tid);
         dialog.close(); status.textContent = '已儲存'; await refresh();
