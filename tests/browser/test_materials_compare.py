@@ -20,3 +20,25 @@ def test_comparison_panel(admin_page, admin_server):
     page.get_by_role('button', name='比較', exact=True).click()
     page.get_by_text('比較失敗：', exact=False).wait_for()
     assert page.get_by_role('button', name='比較', exact=True).is_enabled()
+
+
+def test_comparison_response_discarded_after_tenant_change(admin_page, admin_server):
+    page = admin_page
+    page.goto(admin_server['base_url'] + '/admin/materials', wait_until='domcontentloaded')
+    page.locator('#tab-nesting').click()
+    page.evaluate('''() => {
+      const original = window.fetch;
+      window.fetch = (url, options) => url === '/api/nesting/comparisons'
+        ? new Promise(resolve => { window.resolveComparison = resolve; })
+        : original(url, options);
+    }''')
+    button = page.get_by_role('button', name='比較', exact=True)
+    button.click()
+    assert button.is_disabled()
+    page.locator('#mt-tenant').fill('another-tenant')
+    page.evaluate('''() => window.resolveComparison({ok: true, json: () => Promise.resolve({
+      baseline: {sheetCount: 2}, v3: {sheetCount: 1, scored: {veto: false}}, configHash: 'old'
+    })})''')
+    page.get_by_text('租戶已變更，請重新比較').wait_for()
+    assert button.is_enabled()
+    assert page.get_by_text('V3 使用較少板材').count() == 0
