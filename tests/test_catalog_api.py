@@ -1,0 +1,65 @@
+"""Catalog isolation, persistence and retry behavior."""
+from concurrent.futures import ThreadPoolExecutor
+
+from fastapi.testclient import TestClient
+
+from fox3d.api import create_app
+from fox3d.platform import Platform
+
+
+BASE = '/api/readiness/catalog'
+A = {'X-Tenant-Id': 'tenant-a'}
+B = {'X-Tenant-Id': 'tenant-b'}
+
+
+def test_catalog_lifecycle_and_persistence(platform):
+    client = TestClient(create_app(platform))
+    source = platform.kd.build_sku(tenant_id='tenant-a', kind='DESK_RISER')
+    body = {'source': 'kd', 'sourceId': source['productId']}
+    assert client.post(BASE + '/skus', headers=B, json=body).status_code == 404
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        responses = list(pool.map(lambda _: client.post(BASE + '/skus', headers=A, json=body), range(2)))
+    assert all(response.status_code == 200 for response in responses)
+    sku = responses[0].json()
+    assert responses[1].json() == sku
+    assert len(client.get(BASE + '/skus', headers=A).json()['items']) == 1
+    assert client.post(BASE + '/skus', headers=A, json=body).json() == sku
+    sid = sku['skuId']
+    assert client.get(BASE + '/skus/' + sid, headers=B).status_code == 404
+    assert client.get(BASE + '/skus/' + sid + '/publication', headers=B).status_code == 404
+    publication = client.get(BASE + '/skus/' + sid + '/publication', headers=A)
+    assert publication.status_code == 200
+    assert publication.json()['label'] == 'DRAFT' and publication.json()['liveMachineControl'] is False
+    assert 'CERTIFIED' not in publication.text and '上架' not in publication.text
+    payload = {'name': 'First', 'skuIds': [sid], 'idempotencyKey': 'one'}
+    assert client.post(BASE + '/releases', headers=B, json=payload).status_code == 404
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        responses = list(pool.map(lambda _: client.post(BASE + '/releases', headers=A, json=payload), range(2)))
+    assert all(r.status_code == 200 for r in responses)
+    first = responses[0].json()['releaseId']
+    assert responses[1].json()['releaseId'] == first
+    assert len(client.get(BASE + '/releases', headers=A).json()['items']) == 1
+    assert client.post(BASE + '/releases', headers=A, json={**payload, 'name': 'different'}).status_code == 409
+    second = client.post(BASE + '/releases', headers=A, json={**payload, 'idempotencyKey': 'two'}).json()['releaseId']
+    assert client.post(BASE + '/releases/' + first + '/supersede', headers=B, json={'successor': second}).status_code == 404
+    assert client.post(BASE + '/releases/' + first + '/supersede', headers=A, json={'successor': first}).status_code == 409
+    assert client.post(BASE + '/releases/' + first + '/supersede', headers=A, json={'successor': 'missing'}).status_code == 404
+    assert client.post(BASE + '/releases/' + first + '/supersede', headers=A, json={'successor': second}).json()['stale'] is True
+    assert client.post(BASE + '/releases/' + first + '/supersede', headers=A, json={'successor': second}).status_code == 409
+    restarted = TestClient(create_app(Platform(platform.root, mock_blender=True)))
+    assert restarted.get(BASE + '/skus/' + sid, headers=A).json() == sku
+    assert restarted.get(BASE + '/releases/' + first, headers=A).json()['status'] == 'superseded'
+    assert restarted.get(BASE + '/releases', headers=B).json()['items'] == []
+
+
+def test_catalog_validation_and_hash_conflict(platform):
+    client = TestClient(create_app(platform))
+    for body in ({}, {'source': 'bad', 'sourceId': 'x'}, [], None):
+        assert client.post(BASE + '/skus', headers=A, json=body).status_code == 422
+    rec = platform.retail_fixtures._store_item('fixture-test', {'fixtureId': 'fixture-test', 'tenantId': 'tenant-a', 'engineeringHash': 'hash-one', 'family': 'fixture'}, tenant_id='tenant-a')
+    body = {'source': 'retail', 'sourceId': rec['fixtureId']}
+    assert client.post(BASE + '/skus', headers=B, json=body).status_code == 404
+    assert client.post(BASE + '/skus', headers=A, json=body).json()['family'] == 'fixture'
+    platform.retail_fixtures._store_item('fixture-test', {**rec, 'engineeringHash': 'hash-two'}, tenant_id='tenant-a')
+    assert client.post(BASE + '/skus', headers=A, json=body).status_code == 409
+    assert client.post(BASE + '/releases', headers=A, json={'name': 'x', 'idempotencyKey': 'x', 'skuIds': []}).status_code == 422
