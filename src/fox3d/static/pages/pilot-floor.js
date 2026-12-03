@@ -970,6 +970,7 @@
     clearPendingConfirms();
     updateTenantHint();
     saveTenant();
+    document.dispatchEvent(new CustomEvent('pilot-floor-tenant-committed', { detail: activeTenant }));
     loadOperator();
     loadExceptions();
   }

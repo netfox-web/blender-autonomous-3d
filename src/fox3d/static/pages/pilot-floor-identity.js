@@ -21,13 +21,15 @@
   const dialog = el('dialog'); dialog.style.cssText = 'max-width:90vw;overflow-wrap:anywhere';
   const summary = el('p'); const yes = el('button', '確認'); const no = el('button', '取消');
   yes.type = no.type = 'button'; dialog.append(summary, yes, no); section.append(dialog);
-  const request = async (path, options = {}, tid = tenant.value.trim()) => {
+  let committedTenant;
+  const attempts = new Map();
+  const request = async (path, options = {}, tid = committedTenant) => {
     const response = await fetch(path, { ...options, headers: {'X-Tenant-Id': tid, 'Content-Type': 'application/json'} });
     if (!response.ok) throw new Error(`請求失敗 (${response.status})`);
     return response.json();
   };
   const confirmAction = (button, description, path, body) => {
-    const tid = tenant.value.trim(); const snapshot = JSON.stringify(body);
+    const tid = committedTenant; const snapshot = JSON.stringify(body);
     const controls = [...section.querySelectorAll('input, button'), tenant];
     controls.forEach(c => { c.disabled = true; }); yes.disabled = no.disabled = false;
     summary.textContent = `${description}（租戶：${tid}）`;
@@ -41,39 +43,51 @@
       pending = true; yes.disabled = no.disabled = true;
       try {
         await request(path, {method: 'POST', body: snapshot}, tid);
+        if (body.idempotencyKey) {
+          const {idempotencyKey, ...values} = body;
+          attempts.delete(JSON.stringify([tid, path, ...Object.values(values)]));
+        }
         dialog.close(); status.textContent = '已儲存'; await refresh();
-      } catch (err) { status.textContent = `操作失敗：${err.message}`; dialog.close(); }
+      } catch (err) { status.textContent = `操作失敗：${err.message}`; pending = false; yes.disabled = no.disabled = false; }
     };
     dialog.showModal();
   };
   const button = (label, fn) => { const b = el('button', label); b.type = 'button'; b.onclick = () => fn(b); return b; };
-  const key = () => crypto.randomUUID();
+  const key = (path, ...values) => {
+    const attempt = JSON.stringify([committedTenant, path, ...values]);
+    if (!attempts.has(attempt)) attempts.set(attempt, crypto.randomUUID());
+    return attempts.get(attempt);
+  };
   section.append(button('註冊作業員', b => confirmAction(b, `註冊 ${name.value}`, '/api/pilot/operator/operators',
-    {displayName: name.value, idempotencyKey: key()})));
+    {displayName: name.value, idempotencyKey: key('/api/pilot/operator/operators', name.value)})));
   section.append(button('查詢工單步驟', async b => {
     b.disabled = true; steps.textContent = '';
+    const current = generation; const tid = committedTenant;
     try {
-      const data = await request(`/api/pilot/work-orders/${encodeURIComponent(wo.value)}/traveler`);
+      const data = await request(`/api/pilot/work-orders/${encodeURIComponent(wo.value)}/traveler`, {}, tid);
+      if (current !== generation) return;
       steps.append(el('p', data.stale || !data.valid ? '工單資訊已過期或無效' : '工單步驟（不授權作業）'));
       for (const step of data.operations || []) steps.append(el('p', `${step.seq}. ${step.operation} — ${step.status}`));
-    } catch (err) { steps.textContent = `查詢失敗：${err.message}`; }
+    } catch (err) { if (current === generation) steps.textContent = `查詢失敗：${err.message}`; }
     finally { b.disabled = false; }
   }));
   section.append(steps); root.append(section);
   let generation = 0;
   async function refresh() {
     const current = ++generation;
-    const tid = tenant.value.trim();
-    list.replaceChildren(); shifts.replaceChildren(); steps.replaceChildren();
+    const tid = committedTenant;
+    steps.replaceChildren();
     try {
-      const [ops, sessions] = await Promise.all([request('/api/pilot/operator/operators'), request('/api/pilot/operator/shifts')]);
-      if (current !== generation || tid !== tenant.value.trim()) return;
+      const [ops, sessions] = await Promise.all([request('/api/pilot/operator/operators', {}, tid), request('/api/pilot/operator/shifts', {}, tid)]);
+      if (current !== generation) return;
+      if (!Array.isArray(ops.items) || !Array.isArray(sessions.items)) throw new Error('清單格式錯誤');
+      list.replaceChildren(); shifts.replaceChildren();
       for (const op of ops.items) {
         const row = el('p', `${op.displayName} (${op.operatorId}) — ${op.enabled ? '啟用' : '停用'} `);
         row.append(button(op.enabled ? '停用' : '啟用', b => confirmAction(b, `變更 ${op.displayName} 的啟用狀態`,
           `/api/pilot/operator/operators/${encodeURIComponent(op.operatorId)}/enabled`, {enabled: !op.enabled})));
         row.append(button('開班', b => confirmAction(b, `${op.displayName} 在 ${station.value} 開班`,
-          '/api/pilot/operator/shifts', {operatorId: op.operatorId, stationId: station.value, idempotencyKey: key()})));
+          '/api/pilot/operator/shifts', {operatorId: op.operatorId, stationId: station.value, idempotencyKey: key('/api/pilot/operator/shifts', op.operatorId, station.value)})));
         list.append(row);
       }
       for (const shift of sessions.items) {
@@ -84,7 +98,12 @@
       }
     } catch (err) { if (current === generation) status.textContent = `載入失敗：${err.message}`; }
   }
-  document.querySelector('#pf-refresh').addEventListener('click', refresh);
-  tenant.addEventListener('change', refresh);
-  refresh();
+  document.addEventListener('pilot-floor-tenant-committed', event => {
+    if (committedTenant !== event.detail) { list.replaceChildren(); shifts.replaceChildren(); }
+    committedTenant = event.detail;
+    refresh();
+  });
+  const init = () => { committedTenant = tenant.value.trim() || 'sonaqueen-home'; refresh(); };
+  if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', init);
+  else init();
 })();
