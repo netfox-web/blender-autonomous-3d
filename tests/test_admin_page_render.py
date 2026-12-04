@@ -206,3 +206,19 @@ def test_render_js_snapshots_inputs_and_locks_posts() -> None:
 def test_render_page_has_tenant_hint(client: TestClient) -> None:
     res = client.get("/admin/render")
     assert 'id="rd-tenant-hint"' in res.text
+
+
+def test_render_page_shows_video_qa_and_blocked_reason_as_text(client: TestClient) -> None:
+    res = client.get("/admin/render")
+    assert res.status_code == 200
+    assert "<th>QA</th>" in res.text
+    assert "<th>阻擋原因</th>" in res.text
+    assert 'id="rd-job-qa"' in res.text
+    js = _render_js()
+    assert "function qaDecisionOf" in js
+    assert "function blockedReasonOf" in js
+    assert "function showJobQa" in js
+    assert "line.textContent" in js
+    assert "cellText(qaDecisionOf(j))" in js
+    assert "cellText(blockedReasonOf(j))" in js
+    assert ".innerHTML" not in js

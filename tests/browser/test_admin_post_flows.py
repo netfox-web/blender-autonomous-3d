@@ -175,6 +175,47 @@ def test_render_network_error_shows_failure_and_restores_button(admin_page: Page
     assert "error" in (page.locator("#rd-banner").get_attribute("class") or "")
 
 
+def test_render_video_qa_and_blocked_reason_are_text(admin_page: Page, admin_server: dict[str, Any]) -> None:
+    page = admin_page
+    probe = '<img src=x onerror="window.__fox3dXss=1">'
+    job = {
+        "jobId": "job-qa-1",
+        "jobType": "VIDEO_GROUND_TRUTH",
+        "status": "blocked",
+        "qaDecision": "REJECT",
+        "blockedReason": "BLOCKED_ARTICULATION_AUTHORITY " + probe,
+        "error": "BLOCKED_NO_OPTIX",
+        "createdAt": "2026-12-04T00:00:00",
+        "liveProviderReady": False,
+        "doorOpenReal": False,
+    }
+
+    def handle(route: Route) -> None:
+        path = _path(route.request.url)
+        if route.request.method == "GET" and path in ("/api/3d/jobs", "/api/3d/jobs/job-qa-1"):
+            body = {"items": [job]} if path == "/api/3d/jobs" else job
+            route.fulfill(status=200, content_type="application/json", body=json.dumps(body))
+            return
+        route.continue_()
+
+    page.route(re.compile(r"/api/3d/jobs(?:/job-qa-1)?$"), handle)
+    _goto(page, admin_server["base_url"], "/admin/render", "#rd-jobs-table")
+    page.wait_for_selector("#rd-jobs-table:not([hidden])")
+    row = page.locator("#rd-jobs-body").inner_text()
+    assert "REJECT" in row
+    assert "BLOCKED_ARTICULATION_AUTHORITY" in row
+    assert page.locator("#rd-jobs-body img").count() == 0
+    assert page.evaluate("() => window.__fox3dXss || 0") == 0
+    page.locator("#rd-jobs-body tr").click()
+    page.wait_for_function("() => document.getElementById('rd-job-qa') && !document.getElementById('rd-job-qa').hidden")
+    detail = page.locator("#rd-job-qa").inner_text()
+    assert "QA：REJECT" in detail
+    assert "BLOCKED_ARTICULATION_AUTHORITY" in detail
+    assert "BLOCKED：" in detail
+    assert page.locator("#rd-job-qa img").count() == 0
+    assert page.evaluate("() => window.__fox3dXss || 0") == 0
+
+
 def test_readiness_release_disables_buttons_and_second_click_does_not_repost(
     admin_page: Page, admin_server: dict[str, Any]
 ) -> None:
