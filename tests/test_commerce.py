@@ -278,3 +278,25 @@ def test_snapshot_dates_use_utc_and_inclusive_expiration():
     assert [r["snapshotId"] for r in store.active(at="2026-11-19T03:00:00+00:00")] == ["a"]
     assert not store.active(at="2026-11-19T01:59:59Z")
     assert not store.active(at="2026-11-20T00:00:00Z")
+
+
+def test_forged_legacy_claim_cannot_expose_quarantined_metadata(platform):
+    from fastapi.testclient import TestClient
+
+    from fox3d.api import create_app
+
+    path = platform.providers.fx.root / "fx.json"
+    original = {"items": [{"snapshotId": "private-a", "tenantId": "tenant-b",
+                           "snapshotHash": "private-hash", "importedAt": "2020"}]}
+    path.write_text(json.dumps(original), encoding="utf-8")
+    client = TestClient(create_app(platform))
+    for tenant in ("tenant-a", "tenant-b", "tenant-c"):
+        headers = {"X-Tenant-Id": tenant}
+        response = client.get("/api/commerce/quarantine", headers=headers)
+        assert response.status_code == 404
+        assert "private-a" not in response.text
+        snapshots = client.get("/api/commerce/snapshots", headers=headers)
+        assert snapshots.status_code == 200
+        assert snapshots.json()["items"] == []
+        assert "private-hash" not in snapshots.text
+    assert json.loads(path.read_text(encoding="utf-8")) == original
