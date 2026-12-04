@@ -45,6 +45,7 @@ def catalog_router(provider: Callable[[], Any]) -> APIRouter:
                 if rec.get("productId") == sid:
                     return rec  # type: ignore[no-any-return]
         if source == "factory":
+            platform.factory._sync_from_disk()
             run = platform.factory.runs.get(sid)
             if not run or run.get("tenantId") != tid:
                 raise HTTPException(404, "找不到來源")
@@ -63,6 +64,7 @@ def catalog_router(provider: Callable[[], Any]) -> APIRouter:
                 "bom": run.get("bom"),
             }
         if source == "portfolio":
+            platform.portfolio.load()
             rec = platform.portfolio.candidates.get(sid)
             if not rec or rec.get("tenantId") != tid:
                 raise HTTPException(404, "找不到來源")
@@ -72,8 +74,11 @@ def catalog_router(provider: Callable[[], Any]) -> APIRouter:
                 out["bom"] = sku_part["bom"]
             product_id = rec.get("productId")
             if isinstance(product_id, str):
-                kd_rec = platform.kd.candidates.get(product_id)
-                if kd_rec and kd_rec.get("tenantId") == tid:
+                kd_rec = next(
+                    (row for row in platform.kd.list_candidates(tenant_id=tid) if row.get("productId") == product_id),
+                    None,
+                )
+                if kd_rec:
                     for key in ("instructions", "instructionsV2", "partLabels", "assemblyGraph"):
                         if key in kd_rec:
                             out[key] = kd_rec[key]

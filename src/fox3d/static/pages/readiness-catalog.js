@@ -108,9 +108,29 @@
   cancel.className = 'rd-btn';
 
   var pending = null;
+  var catalogEpoch = 0;
 
   function tenant() {
     return document.getElementById('rd-tenant').value.trim();
+  }
+
+  function clearCatalogView() {
+    skuStatus.textContent = '尚未載入';
+    skuWrap.hidden = true;
+    releaseStatus.hidden = true;
+    releaseStatus.textContent = '';
+    releaseWrap.hidden = true;
+    publicationPanel.hidden = true;
+    while (publicationPanel.firstChild) publicationPanel.removeChild(publicationPanel.firstChild);
+    clearActionStatus();
+  }
+
+  function assemblyStepRows(asm) {
+    var raw = asm.steps || (asm.pack && asm.pack.steps) || [];
+    if (raw && typeof raw === 'object' && !Array.isArray(raw) && Array.isArray(raw.steps)) {
+      raw = raw.steps;
+    }
+    return Array.isArray(raw) ? raw : [];
   }
 
   function labelTag(lbl) {
@@ -287,7 +307,7 @@
       var aRow = node('p', '', publicationPanel);
       aRow.appendChild(document.createTextNode('組裝摘要：'));
       appendTag(aRow, asm.label || 'PARTIAL', asm.label || 'PARTIAL');
-      var steps = asm.steps || (asm.pack && asm.pack.steps) || [];
+      var steps = assemblyStepRows(asm);
       if (steps.length) {
         var ul = node('ul', '', publicationPanel);
         steps.slice(0, 8).forEach(function (step) {
@@ -357,9 +377,11 @@
 
   function refreshCatalog() {
     var tid = tenant();
+    var epoch = catalogEpoch;
     refresh.disabled = true;
     return Promise.all([request('/skus', 'GET', null, tid), request('/releases', 'GET', null, tid)])
       .then(function (parts) {
+        if (epoch !== catalogEpoch || tid !== tenant()) return;
         renderCatalogLists(parts[0].items || [], parts[1].items || []);
       })
       .catch(showError)
@@ -377,8 +399,10 @@
     }
     publication.disabled = true;
     clearActionStatus();
+    var epoch = catalogEpoch;
     request('/skus/' + encodeURIComponent(sid) + '/publication', 'GET', null, tid)
       .then(function (data) {
+        if (epoch !== catalogEpoch || tid !== tenant()) return;
         renderPublication(data);
         actionStatus.hidden = false;
         actionStatus.textContent = '已載入出版包草稿預覽。';
@@ -393,6 +417,14 @@
   refresh.onclick = function () {
     refreshCatalog();
   };
+
+  var tenantEl = document.getElementById('rd-tenant');
+  if (tenantEl) {
+    tenantEl.addEventListener('change', function () {
+      catalogEpoch += 1;
+      clearCatalogView();
+    });
+  }
 
   refreshCatalog();
 }());

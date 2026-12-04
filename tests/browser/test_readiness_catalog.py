@@ -62,7 +62,10 @@ def test_catalog_publication_preview_uses_dom(admin_page, admin_server):
                 'liveMachineControl': False,
                 'publication': {'engineeringHash': 'eng-hash'},
                 'web3d': {'label': 'STUB', 'manifestId': 'm-1'},
-                'assembly': {'label': 'PARTIAL', 'steps': ['步驟一', '步驟二']},
+                'assembly': {
+                    'label': 'PARTIAL',
+                    'steps': {'version': 2, 'steps': [{'title': '步驟一'}, {'title': '步驟二'}], 'manifestHash': 'mh-test'},
+                },
                 'ar': {'label': 'MOCK'},
             },
         ),
@@ -79,6 +82,79 @@ def test_catalog_publication_preview_uses_dom(admin_page, admin_server):
     assert '非上架成功' in panel.inner_text()
     assert 'MOCK' in panel.inner_text()
     assert panel.locator('code').filter(has_text='eng-hash').count() == 1
+    assert '步驟一' in panel.inner_text()
+    assert '尚無組裝步驟明細' not in panel.inner_text()
+
+
+def test_catalog_tenant_switch_ignores_stale_lists(admin_page, admin_server):
+    page = admin_page
+    pending_a = {'resolve': None}
+
+    def skus_handler(route):
+        tid = route.request.headers.get('x-tenant-id', '')
+        if tid == 'tenant-a':
+            def finish():
+                route.fulfill(
+                    status=200,
+                    json={'items': [{'skuId': 'stale-a', 'source': 'kd', 'sourceId': 'p-a', 'engineeringHash': 'h-a', 'status': 'DRAFT'}]},
+                )
+            pending_a['resolve'] = finish
+            return
+        route.fulfill(status=200, json={'items': []})
+
+    page.route('**/api/readiness/catalog/skus', skus_handler)
+    page.route('**/api/readiness/catalog/releases', lambda route: route.fulfill(status=200, json={'items': []}))
+    page.goto(admin_server['base_url'] + '/admin/readiness#catalog')
+    catalog = page.locator('#catalog')
+    catalog.get_by_text('重新查詢目錄').click()
+    page.locator('#rd-tenant').fill('tenant-b')
+    page.locator('#rd-tenant').dispatch_event('change')
+    assert 'stale-a' not in (catalog.inner_text() or '')
+    assert catalog.get_by_role('table', name='SKU 草稿').is_hidden()
+    if pending_a['resolve']:
+        pending_a['resolve']()
+    assert 'stale-a' not in (catalog.inner_text() or '')
+
+
+def test_catalog_tenant_switch_clears_publication(admin_page, admin_server):
+    page = admin_page
+    pending_a = {'resolve': None}
+
+    def publication_handler(route):
+        tid = route.request.headers.get('x-tenant-id', '')
+        if tid == 'tenant-a':
+
+            def finish():
+                route.fulfill(
+                    status=200,
+                    json={
+                        'label': 'DRAFT',
+                        'liveMachineControl': False,
+                        'publication': {'engineeringHash': 'stale-hash'},
+                        'web3d': {'label': 'STUB'},
+                        'assembly': {'label': 'PARTIAL', 'steps': {'steps': [{'title': '舊租戶步驟'}]}},
+                    },
+                )
+
+            pending_a['resolve'] = finish
+            return
+        route.fulfill(status=200, json={'label': 'DRAFT', 'liveMachineControl': False, 'publication': {}, 'web3d': {'label': 'STUB'}})
+
+    page.route('**/api/readiness/catalog/skus/*/publication', publication_handler)
+    page.route('**/api/readiness/catalog/skus', lambda route: route.fulfill(status=200, json={'items': []}))
+    page.route('**/api/readiness/catalog/releases', lambda route: route.fulfill(status=200, json={'items': []}))
+    page.goto(admin_server['base_url'] + '/admin/readiness#catalog')
+    catalog = page.locator('#catalog')
+    catalog.get_by_placeholder('出版包 SKU ID').fill('sku-stale')
+    catalog.get_by_text('查看出版包草稿').click()
+    page.locator('#rd-tenant').fill('tenant-b')
+    page.locator('#rd-tenant').dispatch_event('change')
+    panel = catalog.locator('#rd-catalog-publication')
+    assert panel.is_hidden()
+    if pending_a['resolve']:
+        pending_a['resolve']()
+    assert '舊租戶步驟' not in (catalog.inner_text() or '')
+    assert 'stale-hash' not in (catalog.inner_text() or '')
 
 
 def test_catalog_refresh_lists_skus(admin_page, admin_server):

@@ -107,3 +107,38 @@ def test_factory_and_portfolio_catalog_sources(platform):
     platform.portfolio.candidates[cand['candidateId']]['engineeringHash'] = 'mutated-hash'
     platform.portfolio.persist()
     assert client.post(BASE + '/skus', headers=A, json=body).status_code == 409
+
+
+def test_catalog_factory_and_portfolio_sync_across_platform_instances(platform):
+    second = Platform(platform.root, mock_blender=True)
+    client_b = TestClient(create_app(second))
+    run = platform.furniture_factory_run(tenant_id='tenant-a', render=False, text='跨實例收納櫃')
+    waiting = {'source': 'factory', 'sourceId': run['runId']}
+    assert client_b.post(BASE + '/skus', headers=A, json=waiting).status_code == 404
+    platform.factory.approve(run['runId'], actor='ops')
+    sku = client_b.post(BASE + '/skus', headers=A, json=waiting).json()
+    assert sku['engineeringHash'] == run['assembly']['assemblyHash']
+
+    intent = platform.portfolio.create_intent(tenant_id='tenant-a', segment='STUDENT', demand_source='MOCK', seed='cat1061-x')
+    generated = platform.portfolio.generate_candidates(intent['portfolioId'], tenant_id='tenant-a')
+    cand = next(c for c in generated['candidates'] if c['state'] == 'CANDIDATE')
+    pbody = {'source': 'portfolio', 'sourceId': cand['candidateId']}
+    assert client_b.post(BASE + '/skus', headers=A, json=pbody).json()['engineeringHash'] == cand['engineeringHash']
+
+    third = Platform(platform.root, mock_blender=True)
+    third.portfolio.candidates[cand['candidateId']]['engineeringHash'] = 'mutated-in-other-process'
+    third.portfolio.persist()
+    client_c = TestClient(create_app(Platform(platform.root, mock_blender=True)))
+    assert client_c.post(BASE + '/skus', headers=A, json=pbody).status_code == 409
+
+
+def test_catalog_publication_assembly_steps_manifest_shape(platform):
+    client = TestClient(create_app(platform))
+    source = platform.kd.build_sku(tenant_id='tenant-a', kind='DESK_RISER')
+    instructions = {'version': 2, 'steps': [{'id': 's1', 'title': '鎖緊'}, {'id': 's2', 'title': '裝面板'}], 'manifestHash': 'mh-1'}
+    platform.kd.candidates[source['productId']]['instructionsV2'] = instructions
+    platform.kd.persist(tenant_id='tenant-a')
+    sku = client.post(BASE + '/skus', headers=A, json={'source': 'kd', 'sourceId': source['productId']}).json()
+    pub = client.get(BASE + '/skus/' + sku['skuId'] + '/publication', headers=A).json()
+    assert isinstance(pub['assembly']['steps'], dict)
+    assert pub['assembly']['steps']['steps'][0]['title'] == '鎖緊'

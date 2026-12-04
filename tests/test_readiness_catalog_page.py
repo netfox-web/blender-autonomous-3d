@@ -15,3 +15,5 @@ def test_catalog_page_script_and_safe_rendering():
     assert 'rd-catalog-publication' in script
     assert "'factory'" in script and "'portfolio'" in script
     assert '非上架成功' in script
+    assert 'assemblyStepRows' in script
+    assert 'catalogEpoch' in script
