@@ -11,6 +11,7 @@ from typing import Any
 from fastapi import APIRouter, Body, Header, HTTPException
 
 from fox3d.ids import new_id
+from fox3d.inventory import read_json
 from fox3d.portfolio_api import _require_body, _require_tenant, _tenant
 from fox3d.publish import CatalogRelease, ar_export_boundary, assembly_asset_pack, publication_package, web3d_manifest
 
@@ -44,9 +45,49 @@ def catalog_router(provider: Callable[[], Any]) -> APIRouter:
             for rec in platform.kd.list_candidates(tenant_id=tid):
                 if rec.get("productId") == sid:
                     return rec  # type: ignore[no-any-return]
-        else:
-            factory = {"retail": platform.retail_fixtures, "acrylic": platform.acrylic,
-                       "packaging": platform.packaging}[source]
+        if source == "factory":
+            platform.factory._sync_from_disk()
+            run = platform.factory.runs.get(sid)
+            if not run or run.get("tenantId") != tid:
+                raise HTTPException(404, "找不到來源")
+            gate = run.get("gate") or {}
+            if gate.get("status") != "APPROVED":
+                raise HTTPException(404, "尚未核准方案")
+            assembly = run.get("assembly") or {}
+            lineage = run.get("lineage") or {}
+            eng_hash = assembly.get("assemblyHash") or (lineage.get("furniture") or {}).get("assemblyHash")
+            return {
+                "tenantId": tid,
+                "runId": sid,
+                "engineeringHash": eng_hash,
+                "family": "FACTORY_ASSEMBLY",
+                "spec": {"revision": 1},
+                "bom": run.get("bom"),
+            }
+        if source == "portfolio":
+            payload = read_json(platform.portfolio._path()) or {}
+            portfolio_rec = next((row for row in payload.get("candidates", [])
+                        if isinstance(row, dict) and row.get("candidateId") == sid), None)
+            if not portfolio_rec or portfolio_rec.get("tenantId") != tid:
+                raise HTTPException(404, "找不到來源")
+            out: dict[str, Any] = dict(portfolio_rec)
+            sku_part = portfolio_rec.get("sku")
+            if isinstance(sku_part, dict) and sku_part.get("bom"):
+                out["bom"] = sku_part["bom"]
+            product_id = portfolio_rec.get("productId")
+            if isinstance(product_id, str):
+                kd_rec = next(
+                    (row for row in platform.kd.list_candidates(tenant_id=tid) if row.get("productId") == product_id),
+                    None,
+                )
+                if kd_rec:
+                    for key in ("instructions", "instructionsV2", "partLabels", "assemblyGraph"):
+                        if key in kd_rec:
+                            out[key] = kd_rec[key]
+            return out
+        item_sources = {"retail": platform.retail_fixtures, "acrylic": platform.acrylic, "packaging": platform.packaging}
+        if source in item_sources:
+            factory = item_sources[source]
             factory._sync_tenant(tid)
             rec = factory.items.get(sid)
             if rec and rec.get("tenantId") == tid:
@@ -64,7 +105,7 @@ def catalog_router(provider: Callable[[], Any]) -> APIRouter:
         body = _require_body(payload)
         tid = _require_tenant(x_tenant_id, body)
         source, sid = string(body, "source"), string(body, "sourceId")
-        if source not in ("kd", "retail", "acrylic", "packaging"):
+        if source not in ("kd", "retail", "acrylic", "packaging", "factory", "portfolio"):
             raise HTTPException(422, "source 無效")
         rec = source_record(tid, source, sid)
         eng_hash = rec.get("engineeringHash") or (rec.get("engineering") or {}).get("engineeringHash")

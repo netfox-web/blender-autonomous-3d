@@ -1,5 +1,6 @@
 """Catalog isolation, persistence and retry behavior."""
 from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 
 from fastapi.testclient import TestClient
 
@@ -81,3 +82,93 @@ def test_other_sources_and_assembly(platform):
         assert result['publication']['engineeringHash'] == 'hash'
         assert result['assembly']['label'] == 'PARTIAL'
         assert result['ar']['label'] == 'PARTIAL' and result['web3d']['label'] == 'STUB'
+
+
+def test_factory_and_portfolio_catalog_sources(platform):
+    client = TestClient(create_app(platform))
+    run = platform.furniture_factory_run(tenant_id='tenant-a', render=False, text='做一個收納櫃')
+    waiting = {'source': 'factory', 'sourceId': run['runId']}
+    assert client.post(BASE + '/skus', headers=A, json=waiting).status_code == 404
+    assert client.post(BASE + '/skus', headers=B, json=waiting).status_code == 404
+    platform.factory.approve(run['runId'], actor='ops')
+    sku = client.post(BASE + '/skus', headers=A, json=waiting).json()
+    assert sku['engineeringHash'] == run['assembly']['assemblyHash']
+    assert sku['source'] == 'factory'
+    pub = client.get(BASE + '/skus/' + sku['skuId'] + '/publication', headers=A).json()
+    assert pub['web3d']['label'] == 'STUB'
+    assert 'CERTIFIED' not in client.get(BASE + '/skus/' + sku['skuId'] + '/publication', headers=A).text
+
+    intent = platform.portfolio.create_intent(tenant_id='tenant-a', segment='STUDENT', demand_source='MOCK', seed='cat1049')
+    generated = platform.portfolio.generate_candidates(intent['portfolioId'], tenant_id='tenant-a')
+    cand = next(c for c in generated['candidates'] if c['state'] == 'CANDIDATE')
+    body = {'source': 'portfolio', 'sourceId': cand['candidateId']}
+    assert client.post(BASE + '/skus', headers=B, json=body).status_code == 404
+    psku = client.post(BASE + '/skus', headers=A, json=body).json()
+    assert psku['engineeringHash'] == cand['engineeringHash']
+    platform.portfolio.candidates[cand['candidateId']]['engineeringHash'] = 'mutated-hash'
+    platform.portfolio.persist()
+    assert client.post(BASE + '/skus', headers=A, json=body).status_code == 409
+
+
+def test_catalog_factory_and_portfolio_sync_across_platform_instances(platform):
+    second = Platform(platform.root, mock_blender=True)
+    client_b = TestClient(create_app(second))
+    run = platform.furniture_factory_run(tenant_id='tenant-a', render=False, text='跨實例收納櫃')
+    waiting = {'source': 'factory', 'sourceId': run['runId']}
+    assert client_b.post(BASE + '/skus', headers=A, json=waiting).status_code == 404
+    platform.factory.approve(run['runId'], actor='ops')
+    sku = client_b.post(BASE + '/skus', headers=A, json=waiting).json()
+    assert sku['engineeringHash'] == run['assembly']['assemblyHash']
+
+    intent = platform.portfolio.create_intent(tenant_id='tenant-a', segment='STUDENT', demand_source='MOCK', seed='cat1061-x')
+    generated = platform.portfolio.generate_candidates(intent['portfolioId'], tenant_id='tenant-a')
+    cand = next(c for c in generated['candidates'] if c['state'] == 'CANDIDATE')
+    pbody = {'source': 'portfolio', 'sourceId': cand['candidateId']}
+    assert client_b.post(BASE + '/skus', headers=A, json=pbody).json()['engineeringHash'] == cand['engineeringHash']
+
+    third = Platform(platform.root, mock_blender=True)
+    third.portfolio.candidates[cand['candidateId']]['engineeringHash'] = 'mutated-in-other-process'
+    third.portfolio.persist()
+    client_c = TestClient(create_app(Platform(platform.root, mock_blender=True)))
+    assert client_c.post(BASE + '/skus', headers=A, json=pbody).status_code == 409
+
+
+def test_catalog_publication_assembly_steps_manifest_shape(platform):
+    client = TestClient(create_app(platform))
+    source = platform.kd.build_sku(tenant_id='tenant-a', kind='DESK_RISER')
+    instructions = {'version': 2, 'steps': [{'id': 's1', 'title': '鎖緊'}, {'id': 's2', 'title': '裝面板'}], 'manifestHash': 'mh-1'}
+    platform.kd.candidates[source['productId']]['instructionsV2'] = instructions
+    platform.kd.persist(tenant_id='tenant-a')
+    sku = client.post(BASE + '/skus', headers=A, json={'source': 'kd', 'sourceId': source['productId']}).json()
+    pub = client.get(BASE + '/skus/' + sku['skuId'] + '/publication', headers=A).json()
+    assert isinstance(pub['assembly']['steps'], dict)
+    assert pub['assembly']['steps']['steps'][0]['title'] == '鎖緊'
+
+
+def test_portfolio_catalog_reads_do_not_discard_concurrent_intent(platform, monkeypatch):
+    client = TestClient(create_app(platform))
+    intent = platform.portfolio.create_intent(tenant_id='tenant-a', seed='existing')
+    generated = platform.portfolio.generate_candidates(intent['portfolioId'], tenant_id='tenant-a')
+    candidate = generated['candidates'][0]
+    body = {'source': 'portfolio', 'sourceId': candidate['candidateId']}
+    sku = client.post(BASE + '/skus', headers=A, json=body).json()
+    entered, resume = Event(), Event()
+    persist = platform.portfolio.persist
+
+    def paused_persist():
+        entered.set()
+        resume.wait()
+        persist()
+
+    monkeypatch.setattr(platform.portfolio, 'persist', paused_persist)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(platform.portfolio.create_intent, tenant_id='tenant-a', seed='concurrent')
+        try:
+            entered.wait()
+            assert client.post(BASE + '/skus', headers=A, json=body).status_code == 200
+            assert client.get(BASE + '/skus/' + sku['skuId'] + '/publication', headers=A).status_code == 200
+        finally:
+            resume.set()
+        created = future.result()
+    restarted = Platform(platform.root, mock_blender=True)
+    assert restarted.portfolio.get_intent(created['portfolioId'], tenant_id='tenant-a') == created
