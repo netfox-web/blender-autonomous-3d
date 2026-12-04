@@ -226,6 +226,47 @@ def validate_fixture_authority(authority):
     return verified
 
 
+def require_fixture_closed_geometry(spec, engineering):
+    """Closed fixture doors must be the frozen engineering objects, not a resealed pose.
+
+    Matching tenant, sku and engineeringHash is not enough. Translating every pivot
+    and closed/open transform, then resealing, keeps that hash and still moves frame zero.
+    """
+    if type(spec) is not dict or type(engineering) is not dict:
+        raise ValueError("BLOCKED_ARTICULATION_AUTHORITY")
+    parts = engineering.get("components")
+    if type(parts) is not list:
+        raise ValueError("BLOCKED_ARTICULATION_AUTHORITY")
+    doors = {}
+    for part in parts:
+        if type(part) is not dict or part.get("role") != "door":
+            continue
+        name = part.get("partName")
+        part_id = part.get("partId")
+        if type(name) is not str or not name or type(part_id) is not str or not part_id or name in doors:
+            raise ValueError("BLOCKED_ARTICULATION_AUTHORITY")
+        doors[name] = part_id
+    rows = spec.get("components")
+    if type(rows) is not list or len(rows) != len(doors) or not doors:
+        raise ValueError("BLOCKED_ARTICULATION_AUTHORITY")
+    objects = expected_objects(engineering)
+    seen = set()
+    for row in rows:
+        if type(row) is not dict:
+            raise ValueError("BLOCKED_ARTICULATION_AUTHORITY")
+        name = row.get("objectName")
+        if name not in doors or name in seen or row.get("componentId") != doors[name] or row.get("role") != "door":
+            raise ValueError("BLOCKED_ARTICULATION_AUTHORITY")
+        rest = objects.get(name)
+        matrix = rest.get("matrix") if type(rest) is dict else None
+        if not close_numbers(row.get("closedLocalTransform"), matrix):
+            raise ValueError("BLOCKED_ARTICULATION_AUTHORITY")
+        seen.add(name)
+    if seen != set(doors):
+        raise ValueError("BLOCKED_ARTICULATION_AUTHORITY")
+    return spec
+
+
 def _door_poses(recipe, index, spec):
     u = index/max(1, recipe["frameCount"]-1)
     u = u*u*(3-2*u)
@@ -245,6 +286,64 @@ def _door_poses(recipe, index, spec):
 def door_world_matrix(product_matrix, row, angle_deg):
     """World matrix of one door: product root times the authority parent-local pose."""
     return compose_transform(product_matrix, parent_pose_matrix(row, angle_deg))
+
+
+def _matrix_copy(value):
+    if type(value) is not list or len(value) != 4 or any(type(row) is not list or len(row) != 4 for row in value):
+        raise ValueError("transform_shape")
+    return [[float(item) for item in row] for row in value]
+
+
+def _invert_rigid(matrix):
+    """Inverse of a rigid row-major 4x4. Rotation is transposed."""
+    copied = _matrix_copy(matrix)
+    inverse = [[copied[column][row] for column in range(3)] + [0.0] for row in range(3)]
+    translation = [copied[row][3] for row in range(3)]
+    for row in range(3):
+        inverse[row][3] = -sum(inverse[row][column] * translation[column] for column in range(3))
+    inverse.append([0.0, 0.0, 0.0, 1.0])
+    return inverse
+
+
+def attached_handle_matrix(row, angle_deg, handle_rest):
+    """Parent-local handle pose: the door's rigid delta applied to the closed handle."""
+    if close_numbers(angle_deg, row["closedAngleDeg"]):
+        return _matrix_copy(handle_rest)
+    closed = parent_pose_matrix(row, row["closedAngleDeg"])
+    posed = parent_pose_matrix(row, angle_deg)
+    return compose_transform(compose_transform(posed, _invert_rigid(closed)), handle_rest)
+
+
+def handle_world_matrix(product_matrix, row, angle_deg, handle_rest):
+    """World matrix of `<door>.HANDLE` after the authorized door motion."""
+    return compose_transform(product_matrix, attached_handle_matrix(row, angle_deg, handle_rest))
+
+
+def articulated_local_poses(poses, components, rests):
+    """Parent-local matrices for each authorized door and its attached handle."""
+    if type(poses) is not list or type(components) is not dict or type(rests) is not dict:
+        raise ValueError("door_object_missing")
+    planned = []
+    for pose in poses:
+        if type(pose) is not dict:
+            raise ValueError("door_object_missing")
+        name = pose.get("objectName")
+        row = components.get(name)
+        angle = pose.get("angleDeg")
+        if type(name) is not str or type(row) is not dict or row.get("parentComponentId") != "PRODUCT_ROOT":
+            raise ValueError("door_object_missing")
+        if type(angle) not in (int, float) or type(angle) is bool:
+            raise ValueError("door_object_missing")
+        planned.append((name, parent_pose_matrix(row, angle)))
+        handle_name = name + ".HANDLE"
+        if handle_name not in rests:
+            continue
+        record = rests.get(handle_name)
+        rest = record.get("matrix") if type(record) is dict else None
+        if type(rest) is not list:
+            raise ValueError("door_handle_missing")
+        planned.append((handle_name, attached_handle_matrix(row, angle, rest)))
+    return planned
 
 
 def articulation_matches(actual, expected):

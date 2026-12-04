@@ -9,7 +9,7 @@ from pathlib import Path
 from fox3d.artwork import decode_png_rgb, placement_payload, png_size
 from fox3d.ids import new_id, sha256_bytes, stable_hash
 from fox3d.product_truth import derive_canonical_expected_identity, validate_product_truth_render_pack, validate_frozen_authority_semantics
-from fox3d.video_recipe import ROLES, expected_objects, make_recipe, validate_recipe, frame_plan, close_numbers, articulation_gate, articulation_matches, integer,finite, scene_context_objects, fixture_worker_metadata, validate_fixture_authority, door_world_matrix
+from fox3d.video_recipe import ROLES, expected_objects, make_recipe, validate_recipe, frame_plan, close_numbers, articulation_gate, articulation_matches, integer,finite, scene_context_objects, fixture_worker_metadata, validate_fixture_authority, require_fixture_closed_geometry, door_world_matrix, handle_world_matrix
 
 
 def write_json(path, value):
@@ -67,6 +67,7 @@ def freeze_authority(plat, source, *, sku, product_version, instruction_sha, cod
         verified = validate_fixture_authority(fixture_authority)
         validate_fixture_authority({"articulationAuthority": verified, "identity": identity, "doorOpenReal": False,
                                     "liveProviderReady": False, "authorityKind": "FIXTURE_AUTHORITY"})
+        require_fixture_closed_geometry(verified, engineering)
         articulation = verified
     authority = {"instructionSha": instruction_sha, "codeSha": code_sha, "generationId": generation_id,
                  "sourceFrozen": frozen, "sourcePack": copy.deepcopy(pack), "sourceArtwork": source_artwork, "identity": identity,
@@ -184,11 +185,14 @@ def check_authority(a, seal):
     if stable_hash(a["sourcePack"]) != a["identity"]["productTruthHash"]: raise ValueError("product_truth_hash")
     for key in ("cameraRecipeHash", "sceneRecipeHash", "videoRecipeHash"):
         if a["identity"][key] != a["recipe"][key]: raise ValueError("identity_recipe")
-    articulation_gate(a["recipe"], a)
+    verified_motion = articulation_gate(a["recipe"], a)
+    if a["recipe"]["recipeId"] == "DOOR_OPEN_8S":
+        require_fixture_closed_geometry(verified_motion, a.get("engineering"))
 
 
 def _door_rows(authority):
     spec = validate_fixture_authority(authority)
+    require_fixture_closed_geometry(spec, authority.get("engineering") if type(authority) is dict else None)
     rows = {row["objectName"]: row for row in spec["components"]}
     if any(row["parentComponentId"] != "PRODUCT_ROOT" for row in rows.values()):
         raise ValueError("door_parent")
@@ -214,6 +218,32 @@ def _door_matrix_errors(rows, poses, product_matrix, objects, rest, *, reopen=Fa
             errors.append("door_unmoved")
         if not close_numbers(matrix, expected):
             errors.append("reopen_door" if reopen else "object_matrix")
+    return errors
+
+
+def _handle_matrix_errors(rows, poses, product_matrix, objects, rest, *, reopen=False):
+    """A door handle must take the same rigid delta as its door, including at rest."""
+    errors = []
+    observed = objects if type(objects) is dict else {}
+    frozen = rest if type(rest) is dict else {}
+    for name, row in rows.items():
+        handle = name + ".HANDLE"
+        if handle not in frozen:
+            continue
+        pose = poses.get(name)
+        got = observed.get(handle) if type(observed.get(handle)) is dict else {}
+        matrix = got.get("matrix")
+        original = (frozen.get(handle) or {}).get("matrix") if type(frozen.get(handle)) is dict else None
+        if pose is None or type(original) is not list:
+            errors.append("handle_unmoved")
+            continue
+        closed = handle_world_matrix(product_matrix, row, row["closedAngleDeg"], original)
+        expected = handle_world_matrix(product_matrix, row, pose["angleDeg"], original)
+        moved = not close_numbers(pose["angleDeg"], row["closedAngleDeg"])
+        if moved and close_numbers(matrix, closed):
+            errors.append("handle_unmoved")
+        if not close_numbers(matrix, expected):
+            errors.append("reopen_handle" if reopen else "handle_matrix")
     return errors
 
 
@@ -251,6 +281,10 @@ def validate_observation(a, observation, *, job_id):
             if observation.get(key) != expected:
                 errors.append("fixture_authority_metadata")
         door_rows = _door_rows(a)
+    handle_names = set()
+    if door_rows is not None:
+        frozen = a.get("objects") if type(a.get("objects")) is dict else {}
+        handle_names = {name + ".HANDLE" for name in door_rows if name + ".HANDLE" in frozen}
     for i, frame in enumerate(frames):
         p = frame_plan(r, i, a if door_rows is not None else None)
         if type(frame.get("index")) is not int or frame["index"] != i: errors.append("frame_order")
@@ -272,8 +306,9 @@ def validate_observation(a, observation, *, job_id):
         if objects.keys() != a["objects"].keys(): errors.append("object_topology")
         for name, expected in a["objects"].items():
             obj = objects.get(name, {})
-            # Door matrices come from the authority pose, observed on the object, not the rest pose.
-            compared = ("dimensions",) if door_rows is not None and name in door_rows else ("matrix", "dimensions")
+            # Door and handle matrices come from the authority pose, not the closed rest pose.
+            moving = door_rows is not None and (name in door_rows or name in handle_names)
+            compared = ("dimensions",) if moving else ("matrix", "dimensions")
             for key in compared:
                 if not close_numbers(obj.get(key), expected[key]): errors.append("object_"+key)
             for key in ("vertices", "polygons"):
@@ -281,6 +316,7 @@ def validate_observation(a, observation, *, job_id):
         if door_rows is not None:
             poses = {pose["objectName"]: pose for pose in p["articulation"]}
             errors.extend(_door_matrix_errors(door_rows, poses, p["productMatrix"], objects, a["objects"]))
+            errors.extend(_handle_matrix_errors(door_rows, poses, p["productMatrix"], objects, a["objects"]))
     reopened = observation.get("reopened", [])
     want = sorted({0, r["frameCount"]//2, r["frameCount"]-1})
     if [v.get("index") for v in reopened] != want: errors.append("reopen_frames")
@@ -293,6 +329,7 @@ def validate_observation(a, observation, *, job_id):
                 plan = frame_plan(r, item["index"], a)
                 poses = {pose["objectName"]: pose for pose in plan["articulation"]}
                 errors.extend(_door_matrix_errors(door_rows, poses, plan["productMatrix"], item.get("objects"), a["objects"], reopen=True))
+                errors.extend(_handle_matrix_errors(door_rows, poses, plan["productMatrix"], item.get("objects"), a["objects"], reopen=True))
     return sorted(set(errors))
 
 

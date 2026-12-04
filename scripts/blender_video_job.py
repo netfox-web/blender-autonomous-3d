@@ -17,7 +17,8 @@ sys.modules["fox3d"] = package
 import blender_job as core
 from fox3d.video_recipe import (
     ROLES, validate_recipe, frame_plan, articulation_gate, fixture_worker_metadata,
-    close_numbers, door_world_matrix, parent_pose_matrix, validate_fixture_authority,
+    close_numbers, compose_transform, articulated_local_poses, validate_fixture_authority,
+    require_fixture_closed_geometry,
 )
 
 
@@ -31,17 +32,15 @@ def observe_objects(created):
             for name, obj in created.items()}
 
 
-def apply_door_keyframes(created, poses, components, frame):
-    """Write one parent-local pose and keep it as a keyed rigid transform."""
+def apply_door_keyframes(created, poses, components, frame, rests):
+    """Key each door and carry its `.HANDLE` by the same parent-local rigid delta."""
     from mathutils import Matrix
-    for pose in poses:
-        name = pose["objectName"]
-        row = components.get(name)
+    for name, local in articulated_local_poses(poses, components, rests):
         obj = created.get(name)
-        if row is None or obj is None or row["parentComponentId"] != "PRODUCT_ROOT":
-            raise ValueError("door_object_missing")
+        if obj is None:
+            raise ValueError("door_handle_missing" if name.endswith(".HANDLE") else "door_object_missing")
         obj.matrix_parent_inverse = Matrix.Identity(4)
-        obj.matrix_local = Matrix(parent_pose_matrix(row, pose["angleDeg"]))
+        obj.matrix_local = Matrix(local)
         for channel in ("location", "rotation_euler", "scale"):
             obj.keyframe_insert(data_path=channel, frame=frame)
 
@@ -105,8 +104,14 @@ def run(job):
     view.use_pass_object_index = True; view.use_pass_material_index = True
     started = time.monotonic(); frames = []; outputs = {}
     door_components = None
+    door_rests = None
     if recipe["recipeId"] == "DOOR_OPEN_8S":
-        door_components = {row["objectName"]: row for row in validate_fixture_authority(a)["components"]}
+        verified_doors = validate_fixture_authority(a)
+        require_fixture_closed_geometry(verified_doors, a.get("engineering"))
+        door_components = {row["objectName"]: row for row in verified_doors["components"]}
+        door_rests = a.get("objects")
+        if type(door_rests) is not dict:
+            raise ValueError("door_handle_missing")
     for index in range(recipe["frameCount"]):
         if core._cancelled(job):
             raise ValueError("cancelled")
@@ -116,7 +121,7 @@ def run(job):
         camera.keyframe_insert(data_path="location", frame=index+1)
         camera.keyframe_insert(data_path="rotation_euler", frame=index+1)
         if door_components is not None:
-            apply_door_keyframes(created, plan["articulation"], door_components, index+1)
+            apply_door_keyframes(created, plan["articulation"], door_components, index+1, door_rests)
         bpy.context.view_layer.update()
         records = {}
         roles={**ROLES,**({'context_mask':'png'} if room else {})}
@@ -158,10 +163,10 @@ def run(job):
         observed = observe_objects(created)
         if door_components is not None:
             root = matrix(product_root.matrix_world)
-            for pose in plan["articulation"]:
-                expected = door_world_matrix(root, door_components[pose["objectName"]], pose["angleDeg"])
-                if not close_numbers(observed[pose["objectName"]]["matrix"], expected):
-                    raise ValueError("door_pose_not_applied")
+            for name, local in articulated_local_poses(plan["articulation"], door_components, door_rests):
+                expected = compose_transform(root, local)
+                if name not in observed or not close_numbers(observed[name]["matrix"], expected):
+                    raise ValueError("door_handle_pose_not_applied" if name.endswith(".HANDLE") else "door_pose_not_applied")
         frames.append({"index": index, "timestamp": (scene.frame_current-1)/scene.render.fps,
                        "cameraMatrix": matrix(camera.matrix_world),
                        "intrinsics": [[f, 0., recipe["width"]/2], [0., f, recipe["height"]/2], [0., 0., 1.]],
