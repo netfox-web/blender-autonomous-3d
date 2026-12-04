@@ -6,12 +6,19 @@ import copy
 import pytest
 
 from fox3d.parametric import CabinetEngine
+from fox3d.articulation_authority import seal_articulation_spec
+from fox3d.articulation_authority import parent_pose_matrix
 from fox3d.video_recipe import (
     MAX_EXTENT_MM,
     articulation_gate,
+    close_numbers,
+    door_world_matrix,
     expected_objects,
+    fixture_worker_metadata,
     frame_plan,
+    identity_matrix,
     make_recipe,
+    validate_fixture_authority,
 )
 
 PRESETS = {
@@ -127,3 +134,89 @@ def test_presets_with_current_authority_are_not_blocked(cabinet, kind):
     recipe = _recipe(cabinet, kind, fps=1)
     articulation_gate(recipe, None)
     articulation_gate(recipe, {"ready": True, "claim": "REAL"})
+
+
+def _fixture_spec():
+    from pathlib import Path
+    import json
+
+    path = Path(__file__).parent / "fixtures" / "articulation" / "round2_authorities.json"
+    return json.loads(path.read_text(encoding="utf-8"))[0]
+
+
+def test_fixture_authority_plans_door_frames_without_real_open(cabinet):
+    spec = _fixture_spec()
+    recipe = _recipe(cabinet, "DOOR_OPEN_8S", fps=1)
+    verified = articulation_gate(recipe, spec)
+    bound = {"articulationAuthority": spec, "identity": copy.deepcopy(spec["identity"]), "doorOpenReal": False}
+    assert articulation_gate(recipe, bound)["authorityHash"] == spec["authorityHash"]
+    assert verified["authoritySource"]["kind"] == "FIXTURE_AUTHORITY"
+    assert validate_fixture_authority(spec)["authorityHash"] == spec["authorityHash"]
+    meta = fixture_worker_metadata()
+    assert meta["doorOpenReal"] is False
+    assert meta["authorityKind"] == "FIXTURE_AUTHORITY"
+    assert meta["liveProviderReady"] is False
+    assert meta["liveH3MaxProviderReady"] is False
+    assert meta["liveLtx25ProviderReady"] is False
+    assert frame_plan(recipe, 0)["articulation"] == []
+    first = frame_plan(recipe, 0, spec)["articulation"]
+    last = frame_plan(recipe, recipe["frameCount"] - 1, spec)["articulation"]
+    assert len(first) == 4
+    assert all(row["doorOpenReal"] is False and row["authorityKind"] == "FIXTURE_AUTHORITY" for row in first + last)
+    assert [row["angleDeg"] for row in first] == [0.0, 0.0, 0.0, 0.0]
+    assert [row["angleDeg"] for row in last] == [60.0, 60.0, 60.0, 60.0]
+    mid = frame_plan(recipe, 3, spec)["articulation"][0]["angleDeg"]
+    u = 3 / 7
+    u = u * u * (3 - 2 * u)
+    assert mid == pytest.approx(60.0 * u)
+    assert frame_plan(recipe, 0, spec)["productMatrix"] == frame_plan(recipe, 0)["productMatrix"]
+    for row in spec["components"]:
+        assert close_numbers(parent_pose_matrix(row, row["closedAngleDeg"]), row["closedLocalTransform"])
+        assert close_numbers(parent_pose_matrix(row, row["openAngleDeg"]), row["openLocalTransform"])
+        opened = door_world_matrix(identity_matrix(), row, row["openAngleDeg"])
+        assert close_numbers(opened, row["openLocalTransform"])
+        assert not close_numbers(opened, row["closedLocalTransform"])
+
+
+@pytest.mark.parametrize(
+    "wrapper",
+    [
+        {"doorOpenReal": True},
+        {"liveProviderReady": True},
+        {"liveH3MaxProviderReady": True},
+        {"liveLtx25ProviderReady": True},
+        {"claim": "REAL"},
+        {"authorityKind": "MEASURED_AUTHORITY"},
+        {"articulationAuthority": {"claim": "REAL", "pivot": [0, 0, 0]}},
+    ],
+)
+def test_door_plan_rejects_real_measured_and_unsealed_claims(cabinet, wrapper):
+    recipe = _recipe(cabinet, "DOOR_OPEN_8S", fps=1)
+    spec = _fixture_spec()
+    payload = {"articulationAuthority": spec, "identity": spec["identity"], **wrapper}
+    with pytest.raises(ValueError, match="BLOCKED_ARTICULATION_AUTHORITY"):
+        articulation_gate(recipe, payload)
+    with pytest.raises(ValueError, match="BLOCKED_ARTICULATION_AUTHORITY"):
+        frame_plan(recipe, 0, payload)
+
+
+def test_measured_and_assembly_stay_blocked(cabinet):
+    spec = copy.deepcopy(_fixture_spec())
+    spec.pop("authorityHash")
+    spec["authoritySource"]["kind"] = "MEASURED_AUTHORITY"
+    measured = seal_articulation_spec(spec)
+    recipe = _recipe(cabinet, "DOOR_OPEN_8S", fps=1)
+    with pytest.raises(ValueError, match="BLOCKED_ARTICULATION_AUTHORITY"):
+        articulation_gate(recipe, measured)
+    with pytest.raises(ValueError, match="BLOCKED_ASSEMBLY_AUTHORITY"):
+        articulation_gate(_recipe(cabinet, "ASSEMBLY_EXPLODE_10S", fps=1), _fixture_spec())
+
+
+def test_foreign_video_identity_cannot_borrow_fixture(cabinet):
+    spec = _fixture_spec()
+    recipe = _recipe(cabinet, "DOOR_OPEN_8S", fps=1)
+    foreign = {"articulationAuthority": spec, "identity": {**spec["identity"], "sku": "OTHER-SKU"}}
+    with pytest.raises(ValueError, match="BLOCKED_ARTICULATION_AUTHORITY"):
+        articulation_gate(recipe, foreign)
+    with pytest.raises(ValueError, match="BLOCKED_ARTICULATION_AUTHORITY"):
+        validate_fixture_authority(foreign)

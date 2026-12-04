@@ -208,6 +208,35 @@
     return src === 'MOCK' ? '（MOCK 模擬輸出，非正式渲染）' : '';
   }
 
+  function qaDecisionOf(job) {
+    if (!job || typeof job !== 'object') return '';
+    if (typeof job.qaDecision === 'string') return job.qaDecision;
+    if (job.qa && typeof job.qa === 'object' && typeof job.qa.decision === 'string') return job.qa.decision;
+    return '';
+  }
+
+  function blockedReasonOf(job) {
+    if (!job || typeof job !== 'object') return '';
+    if (typeof job.blockedReason === 'string') return job.blockedReason;
+    const err = String(job.error || '');
+    if (err.indexOf('BLOCKED_') === 0 || String(job.status || '') === 'blocked') return err || 'BLOCKED';
+    return '';
+  }
+
+  function showJobQa(job) {
+    const line = $('rd-job-qa');
+    if (!line) return;
+    const qa = qaDecisionOf(job);
+    const blocked = blockedReasonOf(job);
+    if (!qa && !blocked) {
+      line.hidden = true;
+      line.textContent = '';
+      return;
+    }
+    line.hidden = false;
+    line.textContent = `QA：${qa || '—'}${blocked ? `；BLOCKED：${blocked}` : ''}`;
+  }
+
   // API fields become text nodes. Never assign API data with innerHTML.
   function statusBadge(td, job) {
     const st = String(job.status || '');
@@ -429,6 +458,8 @@
         tr.appendChild(td0);
         tr.appendChild(cellText(j.jobType));
         tr.appendChild(tdStatus);
+        tr.appendChild(cellText(qaDecisionOf(j)));
+        tr.appendChild(cellText(blockedReasonOf(j)));
         tr.appendChild(cellText(j.createdAt ? String(j.createdAt).slice(0, 19) : ''));
         tr.addEventListener('click', () => selectJob(tr.dataset.job));
         tbody.appendChild(tr);
@@ -451,9 +482,11 @@
     $('rd-job-detail').hidden = false;
     $('rd-job-actions').hidden = false;
     $('rd-job-detail').textContent = '載入中…';
+    showJobQa(null);
     try {
       const job = await api(`/api/3d/jobs/${encodeURIComponent(jobId)}`);
       $('rd-job-detail').textContent = pretty(job);
+      showJobQa(job);
       if (!quiet) showBanner('已載入工作明細。');
     } catch (e) {
       $('rd-job-detail').textContent = e.message;

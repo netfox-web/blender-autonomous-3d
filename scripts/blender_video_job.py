@@ -15,7 +15,10 @@ sys.path.insert(0, str(ROOT / "src")); sys.path.insert(0, str(ROOT / "scripts"))
 package = types.ModuleType("fox3d"); package.__path__ = [str(ROOT/"src"/"fox3d")]
 sys.modules["fox3d"] = package
 import blender_job as core
-from fox3d.video_recipe import ROLES, validate_recipe, frame_plan, articulation_gate
+from fox3d.video_recipe import (
+    ROLES, validate_recipe, frame_plan, articulation_gate, fixture_worker_metadata,
+    close_numbers, door_world_matrix, parent_pose_matrix, validate_fixture_authority,
+)
 
 
 def matrix(value):
@@ -26,6 +29,21 @@ def observe_objects(created):
     return {name: {"matrix": matrix(obj.matrix_world), "dimensions": list(obj.dimensions),
                    "vertices": len(obj.data.vertices), "polygons": len(obj.data.polygons)}
             for name, obj in created.items()}
+
+
+def apply_door_keyframes(created, poses, components, frame):
+    """Write one parent-local pose and keep it as a keyed rigid transform."""
+    from mathutils import Matrix
+    for pose in poses:
+        name = pose["objectName"]
+        row = components.get(name)
+        obj = created.get(name)
+        if row is None or obj is None or row["parentComponentId"] != "PRODUCT_ROOT":
+            raise ValueError("door_object_missing")
+        obj.matrix_parent_inverse = Matrix.Identity(4)
+        obj.matrix_local = Matrix(parent_pose_matrix(row, pose["angleDeg"]))
+        for channel in ("location", "rotation_euler", "scale"):
+            obj.keyframe_insert(data_path=channel, frame=frame)
 
 
 def observe_context(created):
@@ -86,14 +104,19 @@ def run(job):
     view.use_pass_z = True; view.use_pass_normal = True
     view.use_pass_object_index = True; view.use_pass_material_index = True
     started = time.monotonic(); frames = []; outputs = {}
+    door_components = None
+    if recipe["recipeId"] == "DOOR_OPEN_8S":
+        door_components = {row["objectName"]: row for row in validate_fixture_authority(a)["components"]}
     for index in range(recipe["frameCount"]):
         if core._cancelled(job):
             raise ValueError("cancelled")
-        plan = frame_plan(recipe, index); scene.frame_set(index+1)
+        plan = frame_plan(recipe, index, a if door_components is not None else None); scene.frame_set(index+1)
         camera.location = plan["location"]
         camera.rotation_euler = (Vector(cfg["lookAt"])-camera.location).to_track_quat('-Z', 'Y').to_euler()
         camera.keyframe_insert(data_path="location", frame=index+1)
         camera.keyframe_insert(data_path="rotation_euler", frame=index+1)
+        if door_components is not None:
+            apply_door_keyframes(created, plan["articulation"], door_components, index+1)
         bpy.context.view_layer.update()
         records = {}
         roles={**ROLES,**({'context_mask':'png'} if room else {})}
@@ -132,11 +155,18 @@ def run(job):
             outputs[f"f{index:04d}_{role}.{ext}"] = str(dest)
         f = recipe["width"]*camera.data.lens/camera.data.sensor_width
         context_mask=records.pop('context_mask',None)
+        observed = observe_objects(created)
+        if door_components is not None:
+            root = matrix(product_root.matrix_world)
+            for pose in plan["articulation"]:
+                expected = door_world_matrix(root, door_components[pose["objectName"]], pose["angleDeg"])
+                if not close_numbers(observed[pose["objectName"]]["matrix"], expected):
+                    raise ValueError("door_pose_not_applied")
         frames.append({"index": index, "timestamp": (scene.frame_current-1)/scene.render.fps,
                        "cameraMatrix": matrix(camera.matrix_world),
                        "intrinsics": [[f, 0., recipe["width"]/2], [0., f, recipe["height"]/2], [0., 0., 1.]],
                        "productMatrix": matrix(product_root.matrix_world),
-                       "objects": observe_objects(created), "articulation": [], "artifacts": records,
+                       "objects": observed, "articulation": plan["articulation"], "artifacts": records,
                        "identity": a["identity"], "blenderJobId": job["jobId"]})
         frames[-1]['sceneContextObjects']=observe_context(context)
         if context_mask:frames[-1]['sceneContextMask']=context_mask
@@ -156,6 +186,8 @@ def run(job):
                    "blenderJobId": job["jobId"], "frames": frames, "appliedPlacements": applied,
                    "reopened": reopened, "blenderVersion": bpy.app.version_string,
                    "device": device, "cyclesDevices": probe.get("devices"), "usedMock": False, "realBlender": True}
+    if recipe["recipeId"] == "DOOR_OPEN_8S":
+        observation.update(fixture_worker_metadata())
     observation["cameraObserved"]={"lens":scene.camera.data.lens,"sensor":scene.camera.data.sensor_width,"sensorFit":scene.camera.data.sensor_fit,
                                   "clipStart":scene.camera.data.clip_start,"clipEnd":scene.camera.data.clip_end,
                                   "width":scene.render.resolution_x,"height":scene.render.resolution_y,"fps":scene.render.fps}
