@@ -62,7 +62,6 @@ ROUTES = [
     ('GET', '/api/release/approvals'),
     ('POST', '/api/commerce/import'),
     ('GET', '/api/commerce/snapshots'),
-    ('GET', '/api/commerce/quarantine'),
     ('POST', '/api/safety/evaluate'),
     ('GET', '/api/pilot/console'),
     ('GET', '/api/pilot/work-orders'),

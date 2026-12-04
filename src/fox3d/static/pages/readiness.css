@@ -51,6 +51,3 @@ body{margin:0;background:var(--bg);color:var(--fg);font:14px/1.55 "Noto Sans TC"
 #rd-history-table,#rd-approvals-table,#rd-snap-table{overflow-x:auto;max-width:100%;min-width:0}
 #rd-history-table .rd-table th,#rd-history-table .rd-table td,#rd-approvals-table .rd-table th,#rd-approvals-table .rd-table td,#rd-snap-table .rd-table th,#rd-snap-table .rd-table td{white-space:normal;overflow-wrap:anywhere}
 @media (min-width:560px){.rd-form-grid{grid-template-columns:1fr 1fr}.rd-form-grid .rd-field:has(textarea){grid-column:1/-1}}
-
-#rd-quarantine-table{overflow-x:auto;max-width:100%;min-width:0}
-#rd-quarantine-table .rd-table th,#rd-quarantine-table .rd-table td{white-space:normal;overflow-wrap:anywhere}
