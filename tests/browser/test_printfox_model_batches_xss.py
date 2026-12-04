@@ -10,7 +10,7 @@ import httpx
 import pytest
 from playwright.sync_api import expect
 
-from tests.browser.conftest import TENANT
+from tests.browser.conftest import TENANT, assert_markup_inert
 
 pytestmark = pytest.mark.browser
 
@@ -22,10 +22,7 @@ SUCCESS_BATCH = "已送出批次"
 
 
 def assert_inert(page) -> None:  # noqa: ANN001
-    assert page.locator('img[src="x"]').count() == 0
-    assert page.locator("[onerror]").count() == 0
-    page.wait_for_timeout(300)
-    assert page.evaluate("() => window.__fox3dXss || 0") == 0
+    assert_markup_inert(page)
 
 
 def _printfox(route, items: list[dict[str, Any]], fail: dict[str, bool]) -> None:

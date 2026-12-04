@@ -4,14 +4,14 @@ from urllib.parse import urlparse
 import pytest
 from playwright.sync_api import expect
 
+from tests.browser.conftest import assert_markup_inert
+
 pytestmark = pytest.mark.browser
 PAYLOAD = '\"><img src=x onerror=window.__xss=1>'
 
 
 def inert(page):
-    page.wait_for_timeout(250)
-    assert page.evaluate('window.__xss || 0') == 0
-    assert page.locator('img[src="x"], [onerror]').count() == 0
+    assert_markup_inert(page, flag="__xss")
 
 
 def test_recipe_family_and_product_fields(admin_page, admin_server):
