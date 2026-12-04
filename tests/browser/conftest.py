@@ -184,16 +184,22 @@ def admin_server(tmp_path_factory: pytest.TempPathFactory) -> Generator[dict[str
     thread = threading.Thread(target=server.run, name="admin-browser-uvicorn", daemon=True)
     thread.start()
     base = f"http://127.0.0.1:{port}"
+    # Startup is the one real wait: the server has no ready callback. The deadline
+    # stays 30s; a miss names the last error instead of stretching the timeout.
     deadline = time.time() + 30
+    last_error = "no response"
     while time.time() < deadline:
         try:
-            if httpx.get(f"{base}/health", timeout=1.0).status_code == 200:
+            response = httpx.get(f"{base}/health", timeout=1.0)
+            if response.status_code == 200:
                 break
-        except httpx.HTTPError:
-            time.sleep(0.05)
+            last_error = f"HTTP {response.status_code}"
+        except httpx.HTTPError as exc:
+            last_error = f"{type(exc).__name__}: {exc}"
+        time.sleep(0.05)
     else:
         server.should_exit = True
-        pytest.fail("admin uvicorn did not become ready")
+        pytest.fail(f"admin uvicorn did not become ready on {base}: {last_error}")
     try:
         yield {"base_url": base, "platform": platform, "port": port}
     finally:
@@ -235,3 +241,76 @@ def admin_page(browser_instance: Browser, admin_server: dict[str, Any]) -> Gener
     page._fox3d_console_errors = console_errors  # type: ignore[attr-defined]
     yield page
     context.close()
+
+
+def flush_macrotasks(page: Any, hops: int = 6) -> None:
+    """Let fetch continuations and image error events run without a wall-clock sleep.
+
+    MessageChannel is not mocked by Playwright's clock, so this still settles when
+    fake timers are paused.
+    """
+    page.evaluate(
+        """(hops) => new Promise((resolve) => {
+            let left = hops;
+            const hop = () => {
+                const channel = new MessageChannel();
+                channel.port1.onmessage = () => {
+                    if (--left > 0) hop();
+                    else resolve(true);
+                };
+                channel.port2.postMessage(null);
+            };
+            hop();
+        })""",
+        hops,
+    )
+
+
+def assert_markup_inert(page: Any, flag: str = "__fox3dXss") -> None:
+    """Hostile markup must stay text. Settle tasks first so an onerror cannot land late."""
+    if not flag.isidentifier():
+        raise ValueError(flag)
+    flush_macrotasks(page)
+    assert page.evaluate(f"() => window.{flag} || 0") == 0
+    assert page.locator('img[src="x"]').count() == 0
+    assert page.locator("[onerror]").count() == 0
+
+
+_EXPOSED_WAIT = 0
+
+
+def wait_for_exposed_count(page: Any, getter_name: str, expected: int) -> None:
+    """Wait until an exposed function reports at least `expected`.
+
+    The predicate must not await the binding inline: Playwright deadlocks if an
+    evaluate call waits on expose_function on the same page.
+    """
+    global _EXPOSED_WAIT
+    _EXPOSED_WAIT += 1
+    page.wait_for_function(
+        """([name, target, token]) => {
+            const store = (window.__fox3dPendingWait = window.__fox3dPendingWait || {});
+            const entry = (store[name] = store[name] || { token: 0, value: -1, busy: false });
+            if (entry.token !== token) {
+                entry.token = token;
+                entry.value = -1;
+                entry.busy = false;
+            }
+            if (!entry.busy && typeof window[name] === 'function') {
+                entry.busy = true;
+                Promise.resolve(window[name]()).then(
+                    (n) => {
+                        if (entry.token === token) {
+                            entry.value = Number(n);
+                            entry.busy = false;
+                        }
+                    },
+                    () => {
+                        if (entry.token === token) entry.busy = false;
+                    }
+                );
+            }
+            return entry.value >= target;
+        }""",
+        arg=[getter_name, expected, _EXPOSED_WAIT],
+    )
