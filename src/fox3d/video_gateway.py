@@ -200,8 +200,7 @@ class VideoCandidateStore:
         return "QA_REJECT"
 
     def _qa_metadata(self, manifest, key, decision, qa=None):
-        meta = {'manifestHash':manifest['manifestHash'], 'decision':decision, 'attemptKey':key,
-                'generationId':manifest['generationId'], 'identity':manifest['identity']}
+        meta = self._legacy_qa_metadata(manifest, key, decision)
         if decision == "REJECT":
             # Durable clue: this candidate is not a Final commerce asset.
             meta["excludedFromFinal"] = True
@@ -209,10 +208,31 @@ class VideoCandidateStore:
             meta["blockedReason"] = self._blocked_reason(qa or {"decision": decision})
         return meta
 
+    def _legacy_qa_metadata(self, manifest, key, decision):
+        # Pre-upgrade REJECT assets stored only this binding. They stay unpublishable.
+        return {'manifestHash':manifest['manifestHash'], 'decision':decision, 'attemptKey':key,
+                'generationId':manifest['generationId'], 'identity':manifest['identity']}
+
     def _candidate_metadata(self, manifest, key, frame, role):
         return {'manifestHash':manifest['manifestHash'], 'attemptKey':key, 'role':role,
                 'frame':frame['index'], 'usedMock':True, 'identity':manifest['identity'],
                 'generationId':manifest['generationId'], 'jobId':manifest['blenderJobId']}
+
+    def _verify_candidate_assets(self, manifest, saved, key):
+        for frame in saved["candidate"].get("frames", []):
+            for role, rec in frame["artifacts"].items():
+                artifact_bytes(rec)
+                if rec.get("dam", {}).get("path") != rec["path"] or rec["dam"].get("sha256") != rec["sha256"]:
+                    raise ValueError("candidate_dam_reference")
+                self._asset_bytes(rec['dam'], tenant=manifest['identity']['tenantId'], kind='video_provider_candidate',
+                                  metadata=self._candidate_metadata(manifest, key, frame, role))
+
+    def _legacy_reject(self, saved, stored_meta, legacy_meta, current_meta):
+        qa = saved.get("qa") if type(saved.get("qa")) is dict else {}
+        return (qa.get("decision") == "REJECT" and stored_meta == legacy_meta and stored_meta != current_meta
+                and saved.get("finalCommerceVideo") is False and saved.get("publishState") == "QA_REJECTED"
+                and saved.get("liveProviderReady") is False and saved.get("visionQaReady") is False
+                and saved.get("usedMock") is True)
 
     def _load_attempt(self,path,manifest):
         saved=json.loads(path.read_text(encoding="utf-8"))
@@ -226,22 +246,30 @@ class VideoCandidateStore:
         qa=saved["qaAsset"];data=Path(qa["path"]).read_bytes()
         if sha256_bytes(data)!=qa["sha256"]:raise ValueError("qa_lineage_tampered")
         if {k:v for k,v in saved.items() if k!="qaAsset"}!=json.loads(data):raise ValueError("attempt_tampered")
-        kind='video_qa_accepted' if saved['qa']['decision']=='PASS' else 'video_qa_rejected'
+        decision=saved['qa']['decision']
+        kind='video_qa_accepted' if decision=='PASS' else 'video_qa_rejected'
+        current_meta=self._qa_metadata(manifest,key,decision,saved['qa'])
+        legacy_meta=self._legacy_qa_metadata(manifest,key,decision)
+        stored_meta=qa.get('metadata') or {}
+        legacy_reject=self._legacy_reject(saved, stored_meta, legacy_meta, current_meta)
         self._asset_bytes(qa,tenant=manifest['identity']['tenantId'],kind=kind,
-                          metadata=self._qa_metadata(manifest,key,saved['qa']['decision'],saved['qa']))
-        if saved['qa']['decision']=='REJECT':
-            if saved['assets'] or saved.get('finalCommerceVideo') is not False:
+                          metadata=legacy_meta if legacy_reject else current_meta)
+        if decision=='REJECT':
+            if saved.get('finalCommerceVideo') is not False:
                 raise ValueError('rejected_candidate_entered_dam')
-            meta=qa.get('metadata') or {}
-            if meta.get('excludedFromFinal') is not True or meta.get('finalCommerceVideo') is not False:
-                raise ValueError('rejected_candidate_entered_dam')
+            if legacy_reject:
+                # Old severe REJECT rows may already hold candidate bytes. Read them, never publish.
+                if saved['assets'] and saved['qa'].get('errors'):
+                    raise ValueError('rejected_candidate_entered_dam')
+                if saved['assets']:
+                    self._verify_candidate_assets(manifest, saved, key)
+            else:
+                if saved['assets']:
+                    raise ValueError('rejected_candidate_entered_dam')
+                if stored_meta.get('excludedFromFinal') is not True or stored_meta.get('finalCommerceVideo') is not False:
+                    raise ValueError('rejected_candidate_entered_dam')
         elif not saved['qa']['errors']:
-            for frame in saved["candidate"].get("frames",[]):
-                for role,rec in frame["artifacts"].items():
-                    artifact_bytes(rec)
-                    if rec.get("dam",{}).get("path")!=rec["path"] or rec["dam"].get("sha256")!=rec["sha256"]:raise ValueError("candidate_dam_reference")
-                    self._asset_bytes(rec['dam'],tenant=manifest['identity']['tenantId'],kind='video_provider_candidate',
-                                      metadata=self._candidate_metadata(manifest,key,frame,role))
+            self._verify_candidate_assets(manifest, saved, key)
         if qa_candidate(manifest,saved['candidate']) != saved['qa']: raise ValueError('durable_qa_changed')
         return saved
 

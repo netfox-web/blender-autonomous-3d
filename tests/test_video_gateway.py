@@ -1,11 +1,14 @@
 """Offline video gateway checks. No live provider, network, or runtime."""
 from __future__ import annotations
 
+import copy
 import json
+from dataclasses import asdict
+from pathlib import Path
 
 import pytest
 
-from fox3d.ids import sha256_bytes
+from fox3d.ids import sha256_bytes, stable_hash
 from fox3d.pngutil import write_png
 from fox3d.video_gateway import (
     H3MaxAdapter,
@@ -15,6 +18,7 @@ from fox3d.video_gateway import (
     qa_candidate,
     submit_provider,
 )
+from fox3d.video_ground_truth import write_json
 # Re-exported so pytest registers fixtures defined in the ground-truth module.
 from test_video_ground_truth import _base_bundle as _base_bundle
 from test_video_ground_truth import bundle as bundle
@@ -255,3 +259,142 @@ def test_reject_dam_clue_excludes_final_and_retry_is_idempotent(bundle):
         assert submitted["liveProviderReady"] is False
         assert submitted["networkExecuted"] is False
         assert submitted["status"] == "BLOCKED_PROVIDER_RUNTIME"
+
+
+def _legacy_metadata(manifest, key):
+    return {
+        "manifestHash": manifest["manifestHash"],
+        "decision": "REJECT",
+        "attemptKey": key,
+        "generationId": manifest["generationId"],
+        "identity": manifest["identity"],
+    }
+
+
+def _write_legacy_reject(bundle, candidate_body, *, key, with_assets):
+    """Persist one pre-upgrade REJECT: old QA metadata, and candidate bytes only when asked."""
+    journal = store(bundle)
+    manifest = bundle["m"]
+    durable = copy.deepcopy(candidate_body)
+    assets = []
+    if with_assets:
+        for frame in durable["frames"]:
+            for role, rec in frame["artifacts"].items():
+                data = Path(rec["path"]).read_bytes()
+                meta = journal._candidate_metadata(manifest, key, frame, role)
+                obj = bundle["plat"].dam.put(
+                    tenant_id=manifest["identity"]["tenantId"],
+                    kind="video_provider_candidate",
+                    name=f"{key}_{frame['index']}_{role}.png",
+                    data=data,
+                    metadata=meta,
+                )
+                rec.update(path=obj.path, sha256=obj.sha256, size=len(data), dam=asdict(obj))
+                assets.append(asdict(obj))
+    qa = qa_candidate(manifest, durable)
+    assert qa["decision"] == "REJECT"
+    fingerprint = stable_hash({
+        "candidate": candidate_body, "seed": 42, "model": "fixture",
+        "modelVersion": "1", "provider": "H3_MAX", "config": {},
+    })
+    saved = {
+        "requestHash": fingerprint, "attemptKey": key, "attemptNumber": 1,
+        "manifestHash": manifest["manifestHash"], "provider": "H3_MAX", "model": "fixture",
+        "modelVersion": "1", "seed": 42, "config": {}, "candidate": durable, "assets": assets,
+        "qa": qa, "retryReason": qa["errors"] or ["product_lock_proxy_drift"],
+        "publishState": "QA_REJECTED", "usedMock": True, "liveProviderReady": False,
+        "visionQaReady": False, "finalCommerceVideo": False,
+    }
+    legacy = _legacy_metadata(manifest, key)
+    assert "excludedFromFinal" not in legacy and "blockedReason" not in legacy
+    qa_obj = bundle["plat"].dam.put(
+        tenant_id=manifest["identity"]["tenantId"],
+        kind="video_qa_rejected",
+        name=key + ".json",
+        data=json.dumps(saved, allow_nan=False).encode(),
+        metadata=legacy,
+    )
+    saved["qaAsset"] = asdict(qa_obj)
+    parent = journal.root / manifest["identity"]["tenantId"] / manifest["generationId"]
+    parent.mkdir(parents=True, exist_ok=True)
+    write_json(parent / f"{key}.json", saved)
+    journal._persist_attempt_set(manifest, [], saved, parent)
+    return journal
+
+
+def test_legacy_severe_reject_can_be_read_and_retried_but_not_published(bundle):
+    forged = _severe_reject(bundle)
+    journal = _write_legacy_reject(bundle, forged, key="legacy-severe", with_assets=True)
+    before = _dam_kinds(bundle)
+    read = record(journal, bundle, forged, key="legacy-severe")
+    assert read["qa"]["decision"] == "REJECT"
+    assert read["assets"]
+    assert "excludedFromFinal" not in read["qaAsset"]["metadata"]
+    assert read["qaAsset"]["metadata"]["decision"] == "REJECT"
+    again = record(journal, bundle, forged, key="legacy-severe")
+    assert again["qaAsset"]["asset_id"] == read["qaAsset"]["asset_id"]
+    assert _dam_kinds(bundle) == before
+    with pytest.raises(ValueError, match="rejected_candidate_cannot_publish"):
+        journal.publish(bundle["m"], "legacy-severe", final=False)
+    with pytest.raises(ValueError, match="rejected_candidate_cannot_publish"):
+        journal.publish(bundle["m"], "legacy-severe", final=True)
+    retry = record(journal, bundle, forged, key="legacy-retry")
+    assert retry["attemptNumber"] == 2
+    assert retry["qa"]["decision"] == "REJECT"
+    assert retry["assets"] == []
+    assert retry["qaAsset"]["metadata"]["excludedFromFinal"] is True
+    assert retry["finalCommerceVideo"] is False
+    with pytest.raises(ValueError, match="rejected_candidate_cannot_publish"):
+        journal.publish(bundle["m"], "legacy-retry", final=False)
+
+
+def test_legacy_error_reject_without_assets_can_be_read_and_retried(bundle):
+    forged = candidate(bundle)
+    forged["identity"]["sku"] = "foreign-sku"
+    decision = qa_candidate(bundle["m"], forged)
+    assert decision["decision"] == "REJECT"
+    assert decision["errors"]
+    journal = _write_legacy_reject(bundle, forged, key="legacy-error", with_assets=False)
+    read = record(journal, bundle, forged, key="legacy-error")
+    assert read["assets"] == []
+    assert read["qa"]["errors"]
+    with pytest.raises(ValueError, match="rejected_candidate_cannot_publish"):
+        journal.publish(bundle["m"], "legacy-error", final=False)
+    retry = record(journal, bundle, candidate(bundle), key="legacy-error-retry")
+    assert retry["qa"]["decision"] == "PASS"
+    assert retry["publishState"] == "QA_ACCEPTED"
+    with pytest.raises(ValueError, match="rejected_candidate_cannot_publish"):
+        journal.publish(bundle["m"], "legacy-error", final=True)
+
+
+def test_current_reject_with_candidate_assets_still_cannot_load(bundle):
+    forged = _severe_reject(bundle)
+    journal = store(bundle)
+    saved = record(journal, bundle, forged, key="current-severe")
+    changed = copy.deepcopy(saved)
+    changed["assets"] = [{"asset_id": "legacy-looking"}]
+    qa_ref = changed.pop("qaAsset")
+    obj = bundle["plat"].dam.put(
+        tenant_id=qa_ref["tenant_id"],
+        kind=qa_ref["kind"],
+        name="current-severe-rewritten.json",
+        data=json.dumps(changed, allow_nan=False).encode(),
+        metadata=qa_ref["metadata"],
+    )
+    changed["qaAsset"] = asdict(obj)
+    parent = journal.root / bundle["m"]["identity"]["tenantId"] / bundle["m"]["generationId"]
+    write_json(parent / "current-severe.json", changed)
+    journal._persist_attempt_set(bundle["m"], [], changed, parent)
+    with pytest.raises(ValueError, match="rejected_candidate_entered_dam"):
+        record(journal, bundle, forged, key="after-current")
+
+
+def test_legacy_reject_byte_tamper_still_blocks_retry(bundle):
+    forged = _severe_reject(bundle)
+    journal = _write_legacy_reject(bundle, forged, key="legacy-tamper", with_assets=True)
+    saved_path = journal.root / bundle["m"]["identity"]["tenantId"] / bundle["m"]["generationId"] / "legacy-tamper.json"
+    saved = json.loads(saved_path.read_text(encoding="utf-8"))
+    target = Path(saved["candidate"]["frames"][0]["artifacts"]["beauty"]["path"])
+    target.write_bytes(b"changed")
+    with pytest.raises(ValueError):
+        record(journal, bundle, forged, key="legacy-tamper-next")
