@@ -386,7 +386,7 @@
       })
       .catch(showError)
       .finally(function () {
-        refresh.disabled = false;
+        if (epoch === catalogEpoch) refresh.disabled = false;
       });
   }
 
@@ -410,7 +410,7 @@
       })
       .catch(showError)
       .finally(function () {
-        publication.disabled = false;
+        if (epoch === catalogEpoch) publication.disabled = false;
       });
   };
 
@@ -423,6 +423,8 @@
     tenantEl.addEventListener('change', function () {
       catalogEpoch += 1;
       clearCatalogView();
+      refresh.disabled = false;
+      publication.disabled = false;
     });
   }
 

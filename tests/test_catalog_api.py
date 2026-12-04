@@ -1,5 +1,6 @@
 """Catalog isolation, persistence and retry behavior."""
 from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 
 from fastapi.testclient import TestClient
 
@@ -142,3 +143,32 @@ def test_catalog_publication_assembly_steps_manifest_shape(platform):
     pub = client.get(BASE + '/skus/' + sku['skuId'] + '/publication', headers=A).json()
     assert isinstance(pub['assembly']['steps'], dict)
     assert pub['assembly']['steps']['steps'][0]['title'] == '鎖緊'
+
+
+def test_portfolio_catalog_reads_do_not_discard_concurrent_intent(platform, monkeypatch):
+    client = TestClient(create_app(platform))
+    intent = platform.portfolio.create_intent(tenant_id='tenant-a', seed='existing')
+    generated = platform.portfolio.generate_candidates(intent['portfolioId'], tenant_id='tenant-a')
+    candidate = generated['candidates'][0]
+    body = {'source': 'portfolio', 'sourceId': candidate['candidateId']}
+    sku = client.post(BASE + '/skus', headers=A, json=body).json()
+    entered, resume = Event(), Event()
+    persist = platform.portfolio.persist
+
+    def paused_persist():
+        entered.set()
+        resume.wait()
+        persist()
+
+    monkeypatch.setattr(platform.portfolio, 'persist', paused_persist)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(platform.portfolio.create_intent, tenant_id='tenant-a', seed='concurrent')
+        try:
+            entered.wait()
+            assert client.post(BASE + '/skus', headers=A, json=body).status_code == 200
+            assert client.get(BASE + '/skus/' + sku['skuId'] + '/publication', headers=A).status_code == 200
+        finally:
+            resume.set()
+        created = future.result()
+    restarted = Platform(platform.root, mock_blender=True)
+    assert restarted.portfolio.get_intent(created['portfolioId'], tenant_id='tenant-a') == created

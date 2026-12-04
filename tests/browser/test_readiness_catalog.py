@@ -4,6 +4,22 @@ import pytest
 pytestmark = pytest.mark.browser
 
 
+def track_stale_response(page):
+    page.add_init_script("""(() => {
+        const original = window.fetch;
+        window.fetch = (...args) => original(...args).then(response => {
+            const originalJson = response.json.bind(response);
+            response.json = () => originalJson().then(data => {
+                if (data.items?.[0]?.skuId === 'stale-a' || data.publication?.engineeringHash === 'stale-hash') {
+                    setTimeout(() => { window.staleResponseProcessed = true; }, 0);
+                }
+                return data;
+            });
+            return response;
+        });
+    })()""")
+
+
 def test_catalog_confirmation(admin_page, admin_server):
     page = admin_page
     page.set_viewport_size({'width': 400, 'height': 800})
@@ -88,73 +104,86 @@ def test_catalog_publication_preview_uses_dom(admin_page, admin_server):
 
 def test_catalog_tenant_switch_ignores_stale_lists(admin_page, admin_server):
     page = admin_page
-    pending_a = {'resolve': None}
+    track_stale_response(page)
+    pending = []
+    counts = {'tenant-a': 0}
 
     def skus_handler(route):
         tid = route.request.headers.get('x-tenant-id', '')
         if tid == 'tenant-a':
-            def finish():
-                route.fulfill(
-                    status=200,
-                    json={'items': [{'skuId': 'stale-a', 'source': 'kd', 'sourceId': 'p-a', 'engineeringHash': 'h-a', 'status': 'DRAFT'}]},
-                )
-            pending_a['resolve'] = finish
-            return
-        route.fulfill(status=200, json={'items': []})
+            counts[tid] += 1
+            if counts[tid] == 2:
+                pending.append(route)
+                return
+        item = {'skuId': 'sku-' + tid, 'source': 'kd', 'sourceId': 'p', 'engineeringHash': 'h', 'status': 'DRAFT'}
+        route.fulfill(status=200, json={'items': [item]})
 
     page.route('**/api/readiness/catalog/skus', skus_handler)
     page.route('**/api/readiness/catalog/releases', lambda route: route.fulfill(status=200, json={'items': []}))
     page.goto(admin_server['base_url'] + '/admin/readiness#catalog')
     catalog = page.locator('#catalog')
+    tenant = page.locator('#rd-tenant')
+    tenant.fill('tenant-a')
+    tenant.dispatch_event('change')
     catalog.get_by_text('重新查詢目錄').click()
-    page.locator('#rd-tenant').fill('tenant-b')
-    page.locator('#rd-tenant').dispatch_event('change')
-    assert 'stale-a' not in (catalog.inner_text() or '')
+    catalog.get_by_role('table', name='SKU 草稿').get_by_text('sku-tenant-a').wait_for()
+    catalog.get_by_text('重新查詢目錄').click()
+    assert len(pending) == 1
+    tenant.fill('tenant-b')
+    tenant.dispatch_event('change')
     assert catalog.get_by_role('table', name='SKU 草稿').is_hidden()
-    if pending_a['resolve']:
-        pending_a['resolve']()
-    assert 'stale-a' not in (catalog.inner_text() or '')
+    catalog.get_by_text('重新查詢目錄').click()
+    catalog.get_by_role('table', name='SKU 草稿').get_by_text('sku-tenant-b').wait_for()
+    pending[0].fulfill(status=200, json={'items': [{'skuId': 'stale-a', 'source': 'kd', 'sourceId': 'p', 'engineeringHash': 'h', 'status': 'DRAFT'}]})
+    page.wait_for_function('() => window.staleResponseProcessed === true')
+    assert 'stale-a' not in catalog.inner_text()
+    assert 'sku-tenant-a' not in catalog.inner_text()
+    assert 'sku-tenant-b' in catalog.inner_text()
 
 
 def test_catalog_tenant_switch_clears_publication(admin_page, admin_server):
     page = admin_page
-    pending_a = {'resolve': None}
+    track_stale_response(page)
+    pending = []
+    counts = {'tenant-a': 0}
 
     def publication_handler(route):
         tid = route.request.headers.get('x-tenant-id', '')
         if tid == 'tenant-a':
-
-            def finish():
-                route.fulfill(
-                    status=200,
-                    json={
-                        'label': 'DRAFT',
-                        'liveMachineControl': False,
-                        'publication': {'engineeringHash': 'stale-hash'},
-                        'web3d': {'label': 'STUB'},
-                        'assembly': {'label': 'PARTIAL', 'steps': {'steps': [{'title': '舊租戶步驟'}]}},
-                    },
-                )
-
-            pending_a['resolve'] = finish
-            return
-        route.fulfill(status=200, json={'label': 'DRAFT', 'liveMachineControl': False, 'publication': {}, 'web3d': {'label': 'STUB'}})
+            counts[tid] += 1
+            if counts[tid] == 2:
+                pending.append(route)
+                return
+        route.fulfill(status=200, json={'label': 'DRAFT', 'liveMachineControl': False,
+                                      'publication': {'engineeringHash': 'hash-' + tid}, 'web3d': {'label': 'STUB'}})
 
     page.route('**/api/readiness/catalog/skus/*/publication', publication_handler)
     page.route('**/api/readiness/catalog/skus', lambda route: route.fulfill(status=200, json={'items': []}))
     page.route('**/api/readiness/catalog/releases', lambda route: route.fulfill(status=200, json={'items': []}))
     page.goto(admin_server['base_url'] + '/admin/readiness#catalog')
     catalog = page.locator('#catalog')
-    catalog.get_by_placeholder('出版包 SKU ID').fill('sku-stale')
-    catalog.get_by_text('查看出版包草稿').click()
-    page.locator('#rd-tenant').fill('tenant-b')
-    page.locator('#rd-tenant').dispatch_event('change')
+    tenant = page.locator('#rd-tenant')
+    tenant.fill('tenant-a')
+    tenant.dispatch_event('change')
+    catalog.get_by_placeholder('出版包 SKU ID').fill('sku-1')
+    button = catalog.get_by_text('查看出版包草稿')
     panel = catalog.locator('#rd-catalog-publication')
+    button.click()
+    panel.get_by_text('hash-tenant-a').wait_for()
+    button.click()
+    assert len(pending) == 1
+    tenant.fill('tenant-b')
+    tenant.dispatch_event('change')
     assert panel.is_hidden()
-    if pending_a['resolve']:
-        pending_a['resolve']()
-    assert '舊租戶步驟' not in (catalog.inner_text() or '')
-    assert 'stale-hash' not in (catalog.inner_text() or '')
+    catalog.get_by_placeholder('出版包 SKU ID').fill('sku-2')
+    button.click()
+    panel.get_by_text('hash-tenant-b').wait_for()
+    pending[0].fulfill(status=200, json={'label': 'DRAFT', 'liveMachineControl': False,
+                                         'publication': {'engineeringHash': 'stale-hash'}, 'web3d': {'label': 'STUB'}})
+    page.wait_for_function('() => window.staleResponseProcessed === true')
+    assert 'stale-hash' not in panel.inner_text()
+    assert 'hash-tenant-a' not in panel.inner_text()
+    assert 'hash-tenant-b' in panel.inner_text()
 
 
 def test_catalog_refresh_lists_skus(admin_page, admin_server):

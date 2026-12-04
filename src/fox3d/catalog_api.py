@@ -11,6 +11,7 @@ from typing import Any
 from fastapi import APIRouter, Body, Header, HTTPException
 
 from fox3d.ids import new_id
+from fox3d.inventory import read_json
 from fox3d.portfolio_api import _require_body, _require_tenant, _tenant
 from fox3d.publish import CatalogRelease, ar_export_boundary, assembly_asset_pack, publication_package, web3d_manifest
 
@@ -64,15 +65,16 @@ def catalog_router(provider: Callable[[], Any]) -> APIRouter:
                 "bom": run.get("bom"),
             }
         if source == "portfolio":
-            platform.portfolio.load()
-            rec = platform.portfolio.candidates.get(sid)
-            if not rec or rec.get("tenantId") != tid:
+            payload = read_json(platform.portfolio._path()) or {}
+            portfolio_rec = next((row for row in payload.get("candidates", [])
+                        if isinstance(row, dict) and row.get("candidateId") == sid), None)
+            if not portfolio_rec or portfolio_rec.get("tenantId") != tid:
                 raise HTTPException(404, "找不到來源")
-            out: dict[str, Any] = dict(rec)
-            sku_part = rec.get("sku") if isinstance(rec.get("sku"), dict) else {}
-            if sku_part.get("bom"):
+            out: dict[str, Any] = dict(portfolio_rec)
+            sku_part = portfolio_rec.get("sku")
+            if isinstance(sku_part, dict) and sku_part.get("bom"):
                 out["bom"] = sku_part["bom"]
-            product_id = rec.get("productId")
+            product_id = portfolio_rec.get("productId")
             if isinstance(product_id, str):
                 kd_rec = next(
                     (row for row in platform.kd.list_candidates(tenant_id=tid) if row.get("productId") == product_id),
