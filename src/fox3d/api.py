@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import math
 import os
 import re
@@ -1307,6 +1308,27 @@ def create_app(platform: Platform | None = None) -> FastAPI:
             return {"items": plat.providers.import_rows(store, rows, source=source), "liveProviderReady": False}
         except (ProviderDisconnectedError, ImportValidationError) as exc:
             raise HTTPException(422, str(exc)) from exc
+
+    @app.get("/api/commerce/quarantine")
+    def commerce_quarantine(x_tenant_id: str | None = Header(default=None)) -> dict[str, Any]:
+        tid = require_tenant(x_tenant_id)
+        items: list[dict[str, Any]] = []
+        for kind in _SNAPSHOT_KINDS:
+            try:
+                rows = getattr(get_platform().providers, kind).quarantined()
+            except (json.JSONDecodeError, OSError):
+                raise HTTPException(503, "隔離快照讀取失敗") from None
+            for row in rows:
+                # The claim is untrusted and is only a visibility filter, never ownership.
+                if row.get("claimedTenantId") != tid:
+                    continue
+                items.append({
+                    "snapshotId": row["snapshotId"], "claimedTenantId": tid,
+                    "kind": kind, "importedAt": row.get("importedAt"),
+                    "snapshotHash": row.get("snapshotHash"),
+                })
+        items.sort(key=lambda row: (row["kind"], row["snapshotId"]))
+        return {"items": items, "total": len(items)}
 
     @app.get("/api/commerce/snapshots")
     def commerce_snapshots(

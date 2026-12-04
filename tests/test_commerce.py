@@ -278,3 +278,49 @@ def test_snapshot_dates_use_utc_and_inclusive_expiration():
     assert [r["snapshotId"] for r in store.active(at="2026-11-19T03:00:00+00:00")] == ["a"]
     assert not store.active(at="2026-11-19T01:59:59Z")
     assert not store.active(at="2026-11-20T00:00:00Z")
+
+
+def test_quarantine_api_is_scoped_read_only_and_excludes_active(platform):
+    from fastapi.testclient import TestClient
+
+    from fox3d.api import create_app
+
+    store = platform.providers.fx
+    path = store.root / "fx.json"
+    malicious = '<img src=x onerror="alert(1)">'
+    path.write_text(json.dumps({"formatVersion": 2, "items": [], "legacyItems": [
+        {"snapshotId": malicious, "claimedTenantId": "tenant-a", "snapshotHash": "hash-a", "importedAt": "2020", "private": "hidden"},
+        {"snapshotId": "b", "claimedTenantId": "tenant-b"},
+        {"snapshotId": "unknown"},
+    ]}), encoding="utf-8")
+    client = TestClient(create_app(platform))
+    headers = {"X-Tenant-Id": "tenant-a"}
+    response = client.get("/api/commerce/quarantine", headers=headers)
+    assert response.status_code == 200
+    assert response.json() == {"items": [{"snapshotId": malicious, "claimedTenantId": "tenant-a", "kind": "fx", "importedAt": "2020", "snapshotHash": "hash-a"}], "total": 1}
+    assert client.get("/api/commerce/quarantine", headers={"X-Tenant-Id": "tenant-b"}).json()["items"][0]["snapshotId"] == "b"
+    assert client.get("/api/commerce/quarantine", headers={"X-Tenant-Id": "tenant-c"}).json()["items"] == []
+    assert client.get("/api/commerce/quarantine").status_code == 400
+    assert client.get("/api/commerce/snapshots", headers=headers).json()["items"] == []
+    assert client.post("/api/commerce/quarantine", headers=headers, json={"snapshotId": malicious}).status_code == 405
+    assert json.loads(path.read_text(encoding="utf-8"))["legacyItems"][0]["snapshotId"] == malicious
+
+
+def test_quarantine_api_empty_store(platform):
+    from fastapi.testclient import TestClient
+
+    from fox3d.api import create_app
+
+    client = TestClient(create_app(platform))
+    assert client.get("/api/commerce/quarantine", headers={"X-Tenant-Id": "tenant-a"}).json() == {"items": [], "total": 0}
+
+
+def test_quarantine_api_empty_file_reports_failure_without_leaking_path(platform):
+    from fastapi.testclient import TestClient
+
+    from fox3d.api import create_app
+
+    (platform.providers.fx.root / "fx.json").write_text("", encoding="utf-8")
+    response = TestClient(create_app(platform)).get("/api/commerce/quarantine", headers={"X-Tenant-Id": "tenant-a"})
+    assert response.status_code == 503
+    assert response.json() == {"detail": "隔離快照讀取失敗"}

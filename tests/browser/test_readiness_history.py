@@ -200,3 +200,26 @@ def test_switch_tenant_network_failure_clears_old_tables(admin_page: Page, admin
     for table in ("rd-history-table", "rd-approvals-table", "rd-snap-table"):
         assert page.locator(f"#{table}").is_hidden()
         assert "old-private" not in (page.locator(f"#{table}").text_content() or "")
+
+
+def test_quarantine_list_and_network_failure(admin_page: Page, admin_server: dict[str, Any]) -> None:
+    page = admin_page
+    seen = []
+
+    def respond(route):  # noqa: ANN001
+        seen.append(route.request.headers.get("x-tenant-id"))
+        route.fulfill(status=200, content_type="application/json", body=json.dumps({"items": [{
+            "snapshotId": XSS, "claimedTenantId": TENANT, "kind": "fx", "importedAt": "2020", "snapshotHash": "hash"
+        }], "total": 1}))
+
+    page.route("**/api/commerce/quarantine", respond)
+    page.goto(admin_server["base_url"] + "/admin/readiness", wait_until="domcontentloaded")
+    expect(page.locator("#rd-quarantine-table")).to_contain_text(XSS)
+    expect(page.locator("#rd-quarantine-status")).to_contain_text("PARTIAL")
+    assert seen == [TENANT]
+    assert page.locator("#rd-quarantine-table img").count() == 0
+    page.unroute("**/api/commerce/quarantine", respond)
+    page.route("**/api/commerce/quarantine", lambda route: route.abort())
+    page.locator("#rd-quarantine-reload").click()
+    expect(page.locator("#rd-quarantine-status")).to_contain_text("載入失敗")
+    assert page.locator("#rd-quarantine-table td").count() == 0

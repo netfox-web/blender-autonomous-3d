@@ -680,6 +680,34 @@
     });
   }
 
+  var quarantineGen = 0;
+  function loadQuarantine() {
+    var st = $('rd-quarantine-status');
+    if (!st) return;
+    var gen = ++quarantineGen;
+    var table = $('rd-quarantine-table');
+    fillTable(table, [], [], function () {});
+    st.textContent = '載入中…';
+    api('GET', '/api/commerce/quarantine', undefined, tenant()).then(function (r) {
+      if (gen !== quarantineGen) return;
+      if (!r || !r.ok) {
+        st.textContent = '載入失敗（HTTP ' + ((r && r.status) || 0) + '）';
+        return;
+      }
+      var rows = (r.data && r.data.items) || [];
+      st.textContent = rows.length ? 'PARTIAL：' + rows.length + ' 筆待歸屬快照' : '此租戶沒有聲稱的隔離快照';
+      fillTable(table, ['種類', '快照 ID', '聲稱租戶', '匯入時間', 'Hash'], rows, function (tr, rec) {
+        cellText(tr, rec.kind);
+        cellText(tr, rec.snapshotId);
+        cellText(tr, rec.claimedTenantId);
+        cellText(tr, rec.importedAt);
+        cellText(tr, rec.snapshotHash);
+      });
+    }).catch(function () {
+      if (gen === quarantineGen) st.textContent = '載入失敗：網路連線錯誤';
+    });
+  }
+
   function focusHash() {
     var id = '';
     try { id = decodeURIComponent(location.hash.slice(1)); } catch (e) { return; }
@@ -703,6 +731,7 @@
         snapOffset = 0;
         loadHistory();
         loadSnapshots();
+        loadQuarantine();
       });
     }
     var reloadBtn = $('rd-reload-overview');
@@ -713,6 +742,7 @@
     loadPhysical();
     loadHistory();
     loadSnapshots();
+    loadQuarantine();
 
     var historyReload = $('rd-history-reload');
     if (historyReload) historyReload.addEventListener('click', function () {
@@ -736,6 +766,8 @@
       historyOffset = 0;
       loadHistory();
     });
+    var quarantineReload = $('rd-quarantine-reload');
+    if (quarantineReload) quarantineReload.addEventListener('click', loadQuarantine);
     var snapReload = $('rd-snap-reload');
     if (snapReload) snapReload.addEventListener('click', function () {
       snapOffset = 0;
