@@ -8,7 +8,7 @@ from urllib.parse import urlsplit
 
 import pytest
 
-from tests.browser.conftest import admin_page_features
+from tests.browser.conftest import admin_page_features, flush_macrotasks
 
 pytestmark = pytest.mark.browser
 
@@ -78,9 +78,19 @@ def _palette_finds(page, keyword: str, title: str) -> None:  # noqa: ANN001
     page.wait_for_selector(".fx-pal:not([hidden])", timeout=5_000)
     search = page.locator(".fx-pal input[type=search]")
     search.fill(keyword)
-    page.wait_for_timeout(150)
     hit = page.locator(".fx-pal-list li").filter(has_text=title)
+    hit.first.wait_for(state="attached", timeout=5_000)
     assert hit.count() >= 1, f"palette missing {title} for query {keyword!r}"
+
+
+def _install_clock(page) -> None:  # noqa: ANN001
+    page.clock.install(time="2026-06-01T08:00:00Z")
+
+
+def _flush_scheduled_posts(page) -> None:  # noqa: ANN001
+    """Fire timers that could still send a duplicate or accidental POST, then settle fetch."""
+    page.clock.run_for(2000)
+    flush_macrotasks(page)
 
 
 @pytest.mark.parametrize("feature", admin_page_features(), ids=lambda f: f["id"])
@@ -117,6 +127,7 @@ def test_admin_page_smoke(
 def test_materials_bench_confirm_cancel_and_single_post(admin_page, admin_server: dict[str, Any]) -> None:
     page = admin_page
     base = admin_server["base_url"]
+    _install_clock(page)
     page.goto(f"{base}/admin/materials", wait_until="domcontentloaded")
     _wait_shell(page, base)
     page.locator("#tab-nesting").click()
@@ -130,7 +141,8 @@ def test_materials_bench_confirm_cancel_and_single_post(admin_page, admin_server
     page.locator("#mt-bench-run").click()
     page.wait_for_selector("#mt-confirm[open]", timeout=5_000)
     page.locator("#mt-confirm-cancel").click()
-    page.wait_for_timeout(200)
+    page.wait_for_function("() => !document.getElementById('mt-confirm').open")
+    _flush_scheduled_posts(page)
     assert counts == []
 
     page.locator("#mt-bench-run").click()
@@ -144,6 +156,7 @@ def test_materials_bench_confirm_cancel_and_single_post(admin_page, admin_server
 def test_kd_sku_confirm_cancel_and_single_post(admin_page, admin_server: dict[str, Any]) -> None:
     page = admin_page
     base = admin_server["base_url"]
+    _install_clock(page)
     page.goto(f"{base}/admin/kd", wait_until="domcontentloaded")
     _wait_shell(page, base)
     page.wait_for_function("() => document.querySelector('#kd-sku-kind') && document.querySelector('#kd-sku-kind').options.length > 0", timeout=20_000)
@@ -157,19 +170,23 @@ def test_kd_sku_confirm_cancel_and_single_post(admin_page, admin_server: dict[st
     page.locator("#kd-sku-form").evaluate("form => form.requestSubmit()")
     page.wait_for_selector("#kd-sku-confirm:not([hidden])", timeout=5_000)
     page.locator("#kd-sku-cancel").click()
+    page.wait_for_function("() => document.getElementById('kd-sku-confirm').hidden")
+    _flush_scheduled_posts(page)
     assert counts == []
 
     page.locator("#kd-sku-form").evaluate("form => form.requestSubmit()")
     page.wait_for_selector("#kd-sku-confirm:not([hidden])", timeout=5_000)
     with page.expect_response(lambda r: r.url.rstrip("/").endswith("/api/kd/skus") and r.request.method == "POST"):
         page.locator("#kd-sku-go").click()
-    page.wait_for_timeout(300)
+    page.wait_for_function("() => document.getElementById('kd-sku-confirm').hidden")
+    _flush_scheduled_posts(page)
     assert len(counts) == 1
 
 
 def test_pilot_purchase_confirm_cancel_and_single_post(admin_page, admin_server: dict[str, Any]) -> None:
     page = admin_page
     base = admin_server["base_url"]
+    _install_clock(page)
     page.goto(f"{base}/admin/pilot", wait_until="domcontentloaded")
     _wait_shell(page, base)
     counts: list[int] = []
@@ -184,6 +201,8 @@ def test_pilot_purchase_confirm_cancel_and_single_post(admin_page, admin_server:
     page.locator("#purchase").evaluate("form => form.requestSubmit()")
     page.wait_for_selector("#confirmation:not([hidden])", timeout=5_000)
     page.locator("#cancel").click()
+    page.wait_for_function("() => document.getElementById('confirmation').hidden")
+    _flush_scheduled_posts(page)
     assert counts == []
 
     page.locator("#purchase input[name=material]").fill("PB_18_WHITE")
@@ -192,7 +211,8 @@ def test_pilot_purchase_confirm_cancel_and_single_post(admin_page, admin_server:
     page.wait_for_selector("#confirmation:not([hidden])", timeout=5_000)
     with page.expect_response(lambda r: "/api/pilot/purchase-requests" in r.url and r.request.method == "POST"):
         page.locator("#confirm").click()
-    page.wait_for_timeout(300)
+    page.wait_for_function("() => document.getElementById('confirmation').hidden")
+    _flush_scheduled_posts(page)
     assert len(counts) == 1
 
 
