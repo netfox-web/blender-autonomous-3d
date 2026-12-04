@@ -7,12 +7,16 @@ import pytest
 
 from fox3d.parametric import CabinetEngine
 from fox3d.articulation_authority import seal_articulation_spec
+from fox3d.articulation_authority import parent_pose_matrix
 from fox3d.video_recipe import (
     MAX_EXTENT_MM,
     articulation_gate,
+    close_numbers,
+    door_world_matrix,
     expected_objects,
     fixture_worker_metadata,
     frame_plan,
+    identity_matrix,
     make_recipe,
     validate_fixture_authority,
 )
@@ -166,6 +170,12 @@ def test_fixture_authority_plans_door_frames_without_real_open(cabinet):
     u = u * u * (3 - 2 * u)
     assert mid == pytest.approx(60.0 * u)
     assert frame_plan(recipe, 0, spec)["productMatrix"] == frame_plan(recipe, 0)["productMatrix"]
+    for row in spec["components"]:
+        assert close_numbers(parent_pose_matrix(row, row["closedAngleDeg"]), row["closedLocalTransform"])
+        assert close_numbers(parent_pose_matrix(row, row["openAngleDeg"]), row["openLocalTransform"])
+        opened = door_world_matrix(identity_matrix(), row, row["openAngleDeg"])
+        assert close_numbers(opened, row["openLocalTransform"])
+        assert not close_numbers(opened, row["closedLocalTransform"])
 
 
 @pytest.mark.parametrize(

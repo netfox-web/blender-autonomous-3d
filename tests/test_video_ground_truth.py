@@ -7,7 +7,7 @@ import pytest
 from fox3d.ids import stable_hash,sha256_bytes
 from fox3d.platform import Platform
 from fox3d.product_truth import run_phase_841_scenario,write_occupancy_png
-from fox3d.video_recipe import make_recipe,validate_recipe,frame_plan,articulation_gate,fixture_worker_metadata,ROLES
+from fox3d.video_recipe import make_recipe,validate_recipe,frame_plan,articulation_gate,fixture_worker_metadata,ROLES,door_world_matrix,close_numbers
 from fox3d.video_ground_truth import freeze_authority,validate_manifest,validate_observation,reopen_sequence,write_json,check_authority
 from fox3d.video_gateway import H3MaxAdapter,LTX25Adapter,qa_candidate,VideoCandidateStore
 
@@ -585,9 +585,13 @@ def _door_sequence(bundle,tmp_path):
     check_authority(a,a['authorityHash'])
     jid='door-job'
     frames=[]
+    rows={row['objectName']:row for row in spec['components']}
     for i in range(a['recipe']['frameCount']):
         plan=frame_plan(a['recipe'],i,a);plan.pop('location')
-        plan.update(objects=copy.deepcopy(a['objects']),identity=copy.deepcopy(a['identity']),blenderJobId=jid)
+        objects=copy.deepcopy(a['objects'])
+        for pose in plan['articulation']:
+            objects[pose['objectName']]['matrix']=door_world_matrix(plan['productMatrix'],rows[pose['objectName']],pose['angleDeg'])
+        plan.update(objects=objects,identity=copy.deepcopy(a['identity']),blenderJobId=jid)
         artifacts={}
         for role,ext in ROLES.items():
             file=tmp_path/f'door_{i}_{role}.{ext}'
@@ -600,7 +604,7 @@ def _door_sequence(bundle,tmp_path):
         plan['artifacts']=artifacts;frames.append(plan)
     obs={'identity':copy.deepcopy(a['identity']),'authorityHash':a['authorityHash'],'blenderJobId':jid,'frames':copy.deepcopy(frames),
          'appliedPlacements':[copy.deepcopy(a['identity'])],'usedMock':True,'realBlender':False,
-         'reopened':[{'index':i,'cameraMatrix':frames[i]['cameraMatrix'],'objects':frames[i]['objects']} for i in (0,4,7)]}
+         'reopened':[{'index':i,'cameraMatrix':copy.deepcopy(frames[i]['cameraMatrix']),'objects':copy.deepcopy(frames[i]['objects'])} for i in (0,4,7)]}
     obs.update(fixture_worker_metadata())
     body={'frames':frames,'blenderJobId':jid,'blenderVersion':'MOCK','device':'MOCK','usedMock':True,
           'videoGroundTruthReady':False,'heroOrbitReal':False,'visionQaReady':False,'globalProductionReady':False}
@@ -624,7 +628,14 @@ def test_fixture_door_manifest_keeps_real_and_live_closed(bundle,tmp_path):
     assert m['videoGroundTruthReady'] is False and m['usedMock'] is True
     assert m['frames'][0]['articulation'][0]['angleDeg']==0.0
     assert m['frames'][-1]['articulation'][0]['angleDeg']==60.0
-    assert m['frames'][0]['objects']==built['a']['objects']
+    row=next(item for item in built['spec']['components'] if item['objectName']=='DOOR_1')
+    closed=door_world_matrix(m['frames'][0]['productMatrix'],row,0.0)
+    opened=door_world_matrix(m['frames'][-1]['productMatrix'],row,60.0)
+    assert close_numbers(m['frames'][0]['objects']['DOOR_1']['matrix'],closed)
+    assert close_numbers(m['frames'][-1]['objects']['DOOR_1']['matrix'],opened)
+    assert not close_numbers(opened,closed)
+    fixed=next(name for name in built['a']['objects'] if name not in {item['objectName'] for item in built['spec']['components']})
+    assert m['frames'][-1]['objects'][fixed]==built['a']['objects'][fixed]
     for adapter in (H3MaxAdapter(),LTX25Adapter()):
         request=adapter.request_package(built['directory'],authority_seal=built['a']['authorityHash'],receipt_seal=built['rs'])
         assert request['liveProviderReady'] is False and request['liveH3MaxProviderReady'] is False and request['liveLtx25ProviderReady'] is False
@@ -638,6 +649,55 @@ def test_fixture_door_manifest_keeps_real_and_live_closed(bundle,tmp_path):
     manifest['manifestHash']=stable_hash({k:v for k,v in manifest.items() if k!='manifestHash'})
     errors=validate_manifest(manifest,authority=built['a'],authority_seal=built['a']['authorityHash'],receipt=forged,receipt_seal=seal,dam=bundle['plat'].dam)
     assert any('articulation' in item for item in errors)
+
+
+def _seal_door_receipt(built, receipt):
+    seal=stable_hash(receipt)
+    manifest=copy.deepcopy(built['m'])
+    manifest.update(receipt['manifestBody'])
+    manifest['receiptHash']=seal
+    manifest['manifestHash']=stable_hash({k:v for k,v in manifest.items() if k!='manifestHash'})
+    return manifest,seal
+
+
+def _park_doors(built, receipt, matrix_for):
+    names=[row['objectName'] for row in built['spec']['components']]
+    for frame in receipt['observation']['frames']:
+        for name in names:
+            frame['objects'][name]['matrix']=matrix_for(name, frame)
+    for item in receipt['observation']['reopened']:
+        source=receipt['observation']['frames'][item['index']]['objects']
+        for name in names:
+            item['objects'][name]['matrix']=copy.deepcopy(source[name]['matrix'])
+    for frame in receipt['manifestBody']['frames']:
+        for name in names:
+            frame['objects'][name]['matrix']=matrix_for(name, frame)
+
+
+def test_unmoved_door_fails_validation(bundle,tmp_path):
+    built=_door_sequence(bundle,tmp_path)
+    parked=copy.deepcopy(built['receipt'])
+    rest=built['a']['objects']
+    _park_doors(built,parked,lambda name, frame: copy.deepcopy(rest[name]['matrix']))
+    assert 'door_unmoved' in validate_observation(built['a'],parked['observation'],job_id='door-job')
+    manifest,seal=_seal_door_receipt(built,parked)
+    errors=validate_manifest(manifest,authority=built['a'],authority_seal=built['a']['authorityHash'],receipt=parked,receipt_seal=seal,dam=bundle['plat'].dam)
+    assert any('door_unmoved' in item for item in errors)
+
+
+def test_reopened_door_left_closed_fails(bundle,tmp_path):
+    built=_door_sequence(bundle,tmp_path)
+    rows={row['objectName']:row for row in built['spec']['components']}
+    forged=copy.deepcopy(built['receipt'])
+    for item in forged['observation']['reopened']:
+        if item['index']==0:
+            continue
+        product=forged['observation']['frames'][item['index']]['productMatrix']
+        for name,row in rows.items():
+            item['objects'][name]['matrix']=door_world_matrix(product,row,row['closedAngleDeg'])
+    errors=validate_observation(built['a'],forged['observation'],job_id='door-job')
+    assert 'door_unmoved' in errors
+    assert 'reopen_door' in errors
 
 
 def test_door_without_fixture_and_foreign_fixture_stay_blocked(bundle):

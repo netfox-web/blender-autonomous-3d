@@ -6,7 +6,7 @@ import importlib.util
 import math
 from pathlib import Path
 
-from fox3d.articulation_authority import AuthorityBlocked, verify_articulation_spec
+from fox3d.articulation_authority import AuthorityBlocked, parent_pose_matrix, verify_articulation_spec
 from fox3d.ids import stable_hash
 
 DURATIONS = {"HERO_ORBIT_8S": 8, "DOOR_OPEN_8S": 8, "ARTWORK_DETAIL_6S": 6,
@@ -59,6 +59,13 @@ def camera_matrix(location, target):
     z = norm([a-b for a, b in zip(location, target)])
     x = norm(cross([0., 0., 1.], z)); y = cross(z, x)
     return [[x[i], y[i], z[i], location[i]] for i in range(3)] + [[0., 0., 0., 1.]]
+
+
+def compose_transform(parent, local):
+    """Rigid product of two 4x4 row-major matrices. Parent coordinates map into world."""
+    if type(parent) is not list or type(local) is not list or len(parent) != 4 or len(local) != 4:
+        raise ValueError("transform_shape")
+    return [[sum(parent[i][k]*local[k][j] for k in range(4)) for j in range(4)] for i in range(4)]
 
 
 def close_numbers(actual, expected, tolerance=2e-5):
@@ -233,6 +240,11 @@ def _door_poses(recipe, index, spec):
             "authorityKind": "FIXTURE_AUTHORITY", "doorOpenReal": False,
         })
     return poses
+
+
+def door_world_matrix(product_matrix, row, angle_deg):
+    """World matrix of one door: product root times the authority parent-local pose."""
+    return compose_transform(product_matrix, parent_pose_matrix(row, angle_deg))
 
 
 def articulation_matches(actual, expected):

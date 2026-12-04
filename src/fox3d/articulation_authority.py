@@ -111,19 +111,28 @@ def _matrix(value: Any) -> None:
     _require(abs(det - 1) < 1e-8, "REFLECTED_TRANSFORM")
 
 
-def _open_transform(row: dict) -> list[list[float]]:
-    # Parent-space hinge rotation relative to the authored closed pose.
+def parent_pose_matrix(row: dict[str, Any], angle_deg: float) -> list[list[float]]:
+    """Parent-local rigid pose: pivot rotation of the closed transform by ``angle_deg``.
+
+    Same order as ``PARENT_PIVOT_DELTA_PREMULTIPLY_CLOSED``. ``angle_deg`` is the
+    absolute hinge angle, not a delta. The closed angle reproduces
+    ``closedLocalTransform``; the authored open angle reproduces ``openLocalTransform``.
+    """
     x, y, z = row["axis"]
-    a = math.radians(row["openAngleDeg"] - row["closedAngleDeg"])
+    a = math.radians(float(angle_deg) - float(row["closedAngleDeg"]))
     c, s, t = math.cos(a), math.sin(a), 1 - math.cos(a)
-    r = [[t*x*x+c, t*x*y-s*z, t*x*z+s*y],
-         [t*x*y+s*z, t*y*y+c, t*y*z-s*x],
-         [t*x*z-s*y, t*y*z+s*x, t*z*z+c]]
+    rotation = [[t*x*x+c, t*x*y-s*z, t*x*z+s*y],
+                [t*x*y+s*z, t*y*y+c, t*y*z-s*x],
+                [t*x*z-s*y, t*y*z+s*x, t*z*z+c]]
     pivot, closed = row["pivot"], row["closedLocalTransform"]
-    result = [[sum(r[i][k]*closed[k][j] for k in range(3)) for j in range(3)]
-              + [pivot[i] + sum(r[i][k]*(closed[k][3]-pivot[k]) for k in range(3))]
-              for i in range(3)]
-    return result + [[0.0, 0.0, 0.0, 1.0]]
+    posed = [[sum(rotation[i][k]*closed[k][j] for k in range(3)) for j in range(3)]
+             + [pivot[i] + sum(rotation[i][k]*(closed[k][3]-pivot[k]) for k in range(3))]
+             for i in range(3)]
+    return posed + [[0.0, 0.0, 0.0, 1.0]]
+
+
+def _open_transform(row: dict) -> list[list[float]]:
+    return parent_pose_matrix(row, row["openAngleDeg"])
 
 
 def _row(row: Any) -> None:
