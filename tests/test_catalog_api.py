@@ -81,3 +81,29 @@ def test_other_sources_and_assembly(platform):
         assert result['publication']['engineeringHash'] == 'hash'
         assert result['assembly']['label'] == 'PARTIAL'
         assert result['ar']['label'] == 'PARTIAL' and result['web3d']['label'] == 'STUB'
+
+
+def test_factory_and_portfolio_catalog_sources(platform):
+    client = TestClient(create_app(platform))
+    run = platform.furniture_factory_run(tenant_id='tenant-a', render=False, text='做一個收納櫃')
+    waiting = {'source': 'factory', 'sourceId': run['runId']}
+    assert client.post(BASE + '/skus', headers=A, json=waiting).status_code == 404
+    assert client.post(BASE + '/skus', headers=B, json=waiting).status_code == 404
+    platform.factory.approve(run['runId'], actor='ops')
+    sku = client.post(BASE + '/skus', headers=A, json=waiting).json()
+    assert sku['engineeringHash'] == run['assembly']['assemblyHash']
+    assert sku['source'] == 'factory'
+    pub = client.get(BASE + '/skus/' + sku['skuId'] + '/publication', headers=A).json()
+    assert pub['web3d']['label'] == 'STUB'
+    assert 'CERTIFIED' not in client.get(BASE + '/skus/' + sku['skuId'] + '/publication', headers=A).text
+
+    intent = platform.portfolio.create_intent(tenant_id='tenant-a', segment='STUDENT', demand_source='MOCK', seed='cat1049')
+    generated = platform.portfolio.generate_candidates(intent['portfolioId'], tenant_id='tenant-a')
+    cand = next(c for c in generated['candidates'] if c['state'] == 'CANDIDATE')
+    body = {'source': 'portfolio', 'sourceId': cand['candidateId']}
+    assert client.post(BASE + '/skus', headers=B, json=body).status_code == 404
+    psku = client.post(BASE + '/skus', headers=A, json=body).json()
+    assert psku['engineeringHash'] == cand['engineeringHash']
+    platform.portfolio.candidates[cand['candidateId']]['engineeringHash'] = 'mutated-hash'
+    platform.portfolio.persist()
+    assert client.post(BASE + '/skus', headers=A, json=body).status_code == 409

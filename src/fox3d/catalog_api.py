@@ -44,9 +44,43 @@ def catalog_router(provider: Callable[[], Any]) -> APIRouter:
             for rec in platform.kd.list_candidates(tenant_id=tid):
                 if rec.get("productId") == sid:
                     return rec  # type: ignore[no-any-return]
-        else:
-            factory = {"retail": platform.retail_fixtures, "acrylic": platform.acrylic,
-                       "packaging": platform.packaging}[source]
+        if source == "factory":
+            run = platform.factory.runs.get(sid)
+            if not run or run.get("tenantId") != tid:
+                raise HTTPException(404, "找不到來源")
+            gate = run.get("gate") or {}
+            if gate.get("status") != "APPROVED":
+                raise HTTPException(404, "尚未核准方案")
+            assembly = run.get("assembly") or {}
+            lineage = run.get("lineage") or {}
+            eng_hash = assembly.get("assemblyHash") or (lineage.get("furniture") or {}).get("assemblyHash")
+            return {
+                "tenantId": tid,
+                "runId": sid,
+                "engineeringHash": eng_hash,
+                "family": "FACTORY_ASSEMBLY",
+                "spec": {"revision": 1},
+                "bom": run.get("bom"),
+            }
+        if source == "portfolio":
+            rec = platform.portfolio.candidates.get(sid)
+            if not rec or rec.get("tenantId") != tid:
+                raise HTTPException(404, "找不到來源")
+            out: dict[str, Any] = dict(rec)
+            sku_part = rec.get("sku") if isinstance(rec.get("sku"), dict) else {}
+            if sku_part.get("bom"):
+                out["bom"] = sku_part["bom"]
+            product_id = rec.get("productId")
+            if isinstance(product_id, str):
+                kd_rec = platform.kd.candidates.get(product_id)
+                if kd_rec and kd_rec.get("tenantId") == tid:
+                    for key in ("instructions", "instructionsV2", "partLabels", "assemblyGraph"):
+                        if key in kd_rec:
+                            out[key] = kd_rec[key]
+            return out
+        item_sources = {"retail": platform.retail_fixtures, "acrylic": platform.acrylic, "packaging": platform.packaging}
+        if source in item_sources:
+            factory = item_sources[source]
             factory._sync_tenant(tid)
             rec = factory.items.get(sid)
             if rec and rec.get("tenantId") == tid:
@@ -64,7 +98,7 @@ def catalog_router(provider: Callable[[], Any]) -> APIRouter:
         body = _require_body(payload)
         tid = _require_tenant(x_tenant_id, body)
         source, sid = string(body, "source"), string(body, "sourceId")
-        if source not in ("kd", "retail", "acrylic", "packaging"):
+        if source not in ("kd", "retail", "acrylic", "packaging", "factory", "portfolio"):
             raise HTTPException(422, "source 無效")
         rec = source_record(tid, source, sid)
         eng_hash = rec.get("engineeringHash") or (rec.get("engineering") or {}).get("engineeringHash")
