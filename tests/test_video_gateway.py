@@ -182,3 +182,76 @@ def test_reject_cannot_enter_final(bundle):
     assert persisted["finalCommerceVideo"] is False
     assert persisted["liveProviderReady"] is False
     assert "REAL" not in persisted["publishState"]
+
+
+def _dam_kinds(bundle):
+    return [obj.kind for obj in bundle["plat"].dam._index.values()]
+
+
+def _severe_reject(bundle):
+    forged = candidate(bundle)
+    path = bundle["tmp"] / "severe-mask.png"
+    rgb = bytearray(32 * 32 * 3)
+    for y in range(6):
+        for x in range(6):
+            i = (y * 32 + x) * 3
+            rgb[i : i + 3] = b"\xff\xff\xff"
+    for y in range(1, 3):
+        for x in range(1, 3):
+            i = (y * 32 + x) * 3
+            rgb[i : i + 3] = b"\xff\xff\xff"
+    write_png(path, 32, 32, bytes(rgb))
+    data = path.read_bytes()
+    art = bundle["tmp"] / "severe-art.png"
+    art_rgb = bytearray(32 * 32 * 3)
+    for y in range(1, 3):
+        for x in range(1, 3):
+            i = (y * 32 + x) * 3
+            art_rgb[i : i + 3] = b"\xff\xff\xff"
+    write_png(art, 32, 32, bytes(art_rgb))
+    art_data = art.read_bytes()
+    forged["frames"][0]["artifacts"]["product_mask"] = {"path": str(path), "sha256": sha256_bytes(data), "size": len(data)}
+    forged["frames"][0]["artifacts"]["artwork_mask"] = {"path": str(art), "sha256": sha256_bytes(art_data), "size": len(art_data)}
+    return forged
+
+
+def test_reject_dam_clue_excludes_final_and_retry_is_idempotent(bundle):
+    forged = _severe_reject(bundle)
+    decision = qa_candidate(bundle["m"], forged)
+    assert decision["decision"] == "REJECT"
+    assert decision["errors"] == []
+    assert decision["visionQaReady"] is False
+    before = _dam_kinds(bundle)
+    journal = store(bundle)
+    saved = record(journal, bundle, forged, key="severe-reject")
+    assert saved["qa"]["decision"] == "REJECT"
+    assert saved["assets"] == []
+    assert saved["publishState"] == "QA_REJECTED"
+    assert saved["finalCommerceVideo"] is False
+    assert saved["liveProviderReady"] is False
+    meta = saved["qaAsset"]["metadata"]
+    assert meta["excludedFromFinal"] is True
+    assert meta["finalCommerceVideo"] is False
+    assert meta["blockedReason"] == "QA_REJECT"
+    assert meta["decision"] == "REJECT"
+    after = _dam_kinds(bundle)
+    assert after.count("video_provider_candidate") == before.count("video_provider_candidate")
+    assert after.count("video_qa_rejected") == before.count("video_qa_rejected") + 1
+    again = record(journal, bundle, forged, key="severe-reject")
+    assert again["qaAsset"]["asset_id"] == saved["qaAsset"]["asset_id"]
+    assert _dam_kinds(bundle).count("video_qa_rejected") == after.count("video_qa_rejected")
+    assert _dam_kinds(bundle).count("video_provider_candidate") == before.count("video_provider_candidate")
+    with pytest.raises(ValueError, match="rejected_candidate_cannot_publish"):
+        journal.publish(bundle["m"], "severe-reject", final=False)
+    with pytest.raises(ValueError, match="rejected_candidate_cannot_publish"):
+        journal.publish(bundle["m"], "severe-reject", final=True)
+    retry = record(journal, bundle, forged, key="severe-retry")
+    assert retry["qa"]["decision"] == "REJECT"
+    assert retry["assets"] == []
+    assert retry["qaAsset"]["metadata"]["excludedFromFinal"] is True
+    assert _dam_kinds(bundle).count("video_provider_candidate") == before.count("video_provider_candidate")
+    for adapter in (H3MaxAdapter(), LTX25Adapter()):
+        submitted = adapter.submit({"sealed": True})
+        assert submitted["liveProviderReady"] is False
+        assert submitted["networkExecuted"] is False
+        assert submitted["status"] == "BLOCKED_PROVIDER_RUNTIME"
