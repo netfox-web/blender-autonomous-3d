@@ -1,6 +1,8 @@
 """Catalog confirmation pins tenant and inputs and fits a narrow viewport."""
 import pytest
 
+from fox3d.kd import assembly_instruction_v2
+
 pytestmark = pytest.mark.browser
 
 
@@ -69,6 +71,12 @@ def test_catalog_network_failure_is_reported(admin_page, admin_server):
 
 def test_catalog_publication_preview_uses_dom(admin_page, admin_server):
     page = admin_page
+    manifest = assembly_instruction_v2(
+        {'steps': [{'step': 1, 'parts': ['panel', '<img src=x>'],
+                    'hardware': ['cam'], 'tool': 'hex_key', 'warning': 'Careful'}]},
+        {'productId': 'product-1'}, {},
+    )
+    manifest['steps'].extend([{'title': '步驟二'}, None, {}])
     page.route(
         '**/api/readiness/catalog/skus/sku-1/publication',
         lambda route: route.fulfill(
@@ -80,7 +88,7 @@ def test_catalog_publication_preview_uses_dom(admin_page, admin_server):
                 'web3d': {'label': 'STUB', 'manifestId': 'm-1'},
                 'assembly': {
                     'label': 'PARTIAL',
-                    'steps': {'version': 2, 'steps': [{'title': '步驟一'}, {'title': '步驟二'}], 'manifestHash': 'mh-test'},
+                    'steps': manifest,
                 },
                 'ar': {'label': 'MOCK'},
             },
@@ -98,7 +106,11 @@ def test_catalog_publication_preview_uses_dom(admin_page, admin_server):
     assert '非上架成功' in panel.inner_text()
     assert 'MOCK' in panel.inner_text()
     assert panel.locator('code').filter(has_text='eng-hash').count() == 1
-    assert '步驟一' in panel.inner_text()
+    rows = panel.locator('li').all_text_contents()
+    assert rows == ['步驟 1 · 零件：panel、<img src=x> · 連接件：cam · 工具：hex_key · 警告：Careful',
+                    '步驟二', '步驟資料不完整', '步驟資料不完整']
+    assert panel.locator('img').count() == 0
+    assert '[object Object]' not in panel.inner_text()
     assert '尚無組裝步驟明細' not in panel.inner_text()
 
 

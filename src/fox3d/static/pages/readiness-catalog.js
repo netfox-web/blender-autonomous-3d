@@ -133,6 +133,27 @@
     return Array.isArray(raw) ? raw : [];
   }
 
+  function assemblyStepText(step) {
+    if (typeof step === 'string') return step;
+    if (!step || typeof step !== 'object' || Array.isArray(step)) return '步驟資料不完整';
+    var parts = [];
+    function scalar(value) {
+      return typeof value === 'string' || typeof value === 'number' ? String(value) : '';
+    }
+    var number = scalar(step.step);
+    var title = scalar(step.title) || scalar(step.name);
+    if (number) parts.push('步驟 ' + number);
+    if (title) parts.push(title);
+    [['inputs', '零件'], ['connectors', '連接件'], ['tools', '工具']].forEach(function (field) {
+      if (!Array.isArray(step[field[0]])) return;
+      var values = step[field[0]].map(scalar).filter(function (value) { return value !== ''; });
+      if (values.length) parts.push(field[1] + '：' + values.join('、'));
+    });
+    var warning = scalar(step.warning);
+    if (warning) parts.push('警告：' + warning);
+    return parts.length ? parts.join(' · ') : '步驟資料不完整';
+  }
+
   function labelTag(lbl) {
     if (!lbl) return '';
     var u = String(lbl).toUpperCase();
@@ -311,7 +332,7 @@
       if (steps.length) {
         var ul = node('ul', '', publicationPanel);
         steps.slice(0, 8).forEach(function (step) {
-          node('li', typeof step === 'string' ? step : String(step.title || step.name || step), ul);
+          node('li', assemblyStepText(step), ul);
         });
       } else {
         node('p', '（尚無組裝步驟明細）', publicationPanel).className = 'rd-muted';
