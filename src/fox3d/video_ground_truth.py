@@ -9,7 +9,7 @@ from pathlib import Path
 from fox3d.artwork import decode_png_rgb, placement_payload, png_size
 from fox3d.ids import new_id, sha256_bytes, stable_hash
 from fox3d.product_truth import derive_canonical_expected_identity, validate_product_truth_render_pack, validate_frozen_authority_semantics
-from fox3d.video_recipe import ROLES, expected_objects, make_recipe, validate_recipe, frame_plan, close_numbers, articulation_gate, integer,finite, scene_context_objects
+from fox3d.video_recipe import ROLES, expected_objects, make_recipe, validate_recipe, frame_plan, close_numbers, articulation_gate, articulation_matches, integer,finite, scene_context_objects, fixture_worker_metadata, validate_fixture_authority
 
 
 def write_json(path, value):
@@ -25,7 +25,7 @@ def safe_id(value):
 
 def freeze_authority(plat, source, *, sku, product_version, instruction_sha, code_sha, generation_id,
                      kind="HERO_ORBIT_8S", fps=12, width=128, height=128, allow_mock=False,
-                     code_tree_clean=False,development_only=True):
+                     code_tree_clean=False,development_only=True, fixture_authority=None):
     if type(code_tree_clean) is not bool or type(development_only) is not bool:raise ValueError("strict_evidence_flags")
     for v in (sku, generation_id): safe_id(v)
     integer(product_version, 1, 1000000, "product_version")
@@ -60,10 +60,18 @@ def freeze_authority(plat, source, *, sku, product_version, instruction_sha, cod
     if type(frozen.get("placement")) is not dict or stable_hash(placement_payload(frozen["placement"])) != canonical.get("placementHash"):
         raise ValueError("source_placement")
     payload = plat.artwork.blender_job_payload(tenant_id=tenant, engineering=engineering, placement_ids=[canonical["placementId"]])
+    articulation = None
+    if fixture_authority is not None:
+        if kind != "DOOR_OPEN_8S":
+            raise ValueError("BLOCKED_ARTICULATION_AUTHORITY")
+        verified = validate_fixture_authority(fixture_authority)
+        validate_fixture_authority({"articulationAuthority": verified, "identity": identity, "doorOpenReal": False,
+                                    "liveProviderReady": False, "authorityKind": "FIXTURE_AUTHORITY"})
+        articulation = verified
     authority = {"instructionSha": instruction_sha, "codeSha": code_sha, "generationId": generation_id,
                  "sourceFrozen": frozen, "sourcePack": copy.deepcopy(pack), "sourceArtwork": source_artwork, "identity": identity,
                  "engineering": engineering, "recipe": recipe, "objects": expected_objects(engineering),
-                 "payload": payload, "sourceUsedMock": mock, "articulationAuthority": None}
+                 "payload": payload, "sourceUsedMock": mock, "articulationAuthority": articulation}
     authority.update(codeTreeClean=code_tree_clean,developmentOnly=development_only)
     authority["authorityHash"] = stable_hash(authority)
     return authority
@@ -206,13 +214,18 @@ def validate_observation(a, observation, *, job_id):
     else:
         for k in ("objectName", "componentId", "artworkHash", "placementHash", "finalUvHash", "artworkSha256"):
             if applied[0].get(k) != a["identity"][k]: errors.append("applied_"+k)
+    if r["recipeId"] == "DOOR_OPEN_8S":
+        meta = fixture_worker_metadata()
+        for key, expected in meta.items():
+            if observation.get(key) != expected:
+                errors.append("fixture_authority_metadata")
     for i, frame in enumerate(frames):
-        p = frame_plan(r, i)
+        p = frame_plan(r, i, a if r["recipeId"] == "DOOR_OPEN_8S" else None)
         if type(frame.get("index")) is not int or frame["index"] != i: errors.append("frame_order")
         if not close_numbers(frame.get("timestamp"), p["timestamp"], 1e-9): errors.append("timestamp")
         for key in ("cameraMatrix", "intrinsics", "productMatrix"):
             if not close_numbers(frame.get(key), p[key]): errors.append(key)
-        if frame.get("articulation") != []: errors.append("articulation")
+        if not articulation_matches(frame.get("articulation"), p["articulation"]): errors.append("articulation")
         if frame.get("identity") != a["identity"] or frame.get("blenderJobId") != job_id: errors.append("frame_identity_job")
         if observation.get("usedMock") is False and any(not frame.get("artifacts",{}).get(role,{}).get("decoded") for role in ("depth","normal")):
             errors.append("missing_decoded_EXR")
@@ -306,6 +319,10 @@ def validate_manifest(manifest, *, authority, authority_seal, receipt, receipt_s
         if stable_hash(manifest) != stable_hash(expected): raise ValueError("manifest_receipt_or_identity")
         for flag in ("doorOpenReal","visionQaReady","liveProviderReady","globalProductionReady"):
             if manifest.get(flag) is not False:raise ValueError("unsupported_readiness_promotion")
+        if authority["recipe"]["recipeId"] == "DOOR_OPEN_8S":
+            for key, expected in fixture_worker_metadata().items():
+                if manifest.get(key) != expected:
+                    raise ValueError("fixture_authority_metadata")
         if type(manifest.get("videoGroundTruthReady")) is not bool or type(manifest.get("usedMock")) is not bool:raise ValueError("strict_readiness_bool")
         errors = validate_observation(authority, receipt["observation"], job_id=receipt["jobId"])
         if errors: raise ValueError(",".join(errors))
@@ -377,6 +394,8 @@ def execute_sequence(plat, authority, directory):
     body={"frames":frames,"blenderJobId":job_id,"blenderVersion":obs["blenderVersion"],"device":obs["device"],
           "usedMock":obs["usedMock"],"videoGroundTruthReady":ready,"heroOrbitReal":ready and a["recipe"]["recipeId"]=="HERO_ORBIT_8S",
           "doorOpenReal":False,"visionQaReady":False,"liveProviderReady":False,"globalProductionReady":False}
+    if a["recipe"]["recipeId"] == "DOOR_OPEN_8S":
+        body.update(fixture_worker_metadata())
     receipt={"authorityHash":seal,"jobId":job_id,"observation":obs,"supportArtifacts":supports,"manifestBody":body}
     receipt_seal=stable_hash(receipt)
     manifest={"schema":"VIDEO_GROUND_TRUTH_MANIFEST_V1","authorityHash":seal,"instructionSha":a["instructionSha"],"codeSha":a["codeSha"],

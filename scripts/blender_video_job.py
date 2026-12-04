@@ -15,7 +15,7 @@ sys.path.insert(0, str(ROOT / "src")); sys.path.insert(0, str(ROOT / "scripts"))
 package = types.ModuleType("fox3d"); package.__path__ = [str(ROOT/"src"/"fox3d")]
 sys.modules["fox3d"] = package
 import blender_job as core
-from fox3d.video_recipe import ROLES, validate_recipe, frame_plan, articulation_gate
+from fox3d.video_recipe import ROLES, validate_recipe, frame_plan, articulation_gate, fixture_worker_metadata
 
 
 def matrix(value):
@@ -89,7 +89,7 @@ def run(job):
     for index in range(recipe["frameCount"]):
         if core._cancelled(job):
             raise ValueError("cancelled")
-        plan = frame_plan(recipe, index); scene.frame_set(index+1)
+        plan = frame_plan(recipe, index, a if recipe["recipeId"] == "DOOR_OPEN_8S" else None); scene.frame_set(index+1)
         camera.location = plan["location"]
         camera.rotation_euler = (Vector(cfg["lookAt"])-camera.location).to_track_quat('-Z', 'Y').to_euler()
         camera.keyframe_insert(data_path="location", frame=index+1)
@@ -136,7 +136,7 @@ def run(job):
                        "cameraMatrix": matrix(camera.matrix_world),
                        "intrinsics": [[f, 0., recipe["width"]/2], [0., f, recipe["height"]/2], [0., 0., 1.]],
                        "productMatrix": matrix(product_root.matrix_world),
-                       "objects": observe_objects(created), "articulation": [], "artifacts": records,
+                       "objects": observe_objects(created), "articulation": plan["articulation"], "artifacts": records,
                        "identity": a["identity"], "blenderJobId": job["jobId"]})
         frames[-1]['sceneContextObjects']=observe_context(context)
         if context_mask:frames[-1]['sceneContextMask']=context_mask
@@ -156,6 +156,8 @@ def run(job):
                    "blenderJobId": job["jobId"], "frames": frames, "appliedPlacements": applied,
                    "reopened": reopened, "blenderVersion": bpy.app.version_string,
                    "device": device, "cyclesDevices": probe.get("devices"), "usedMock": False, "realBlender": True}
+    if recipe["recipeId"] == "DOOR_OPEN_8S":
+        observation.update(fixture_worker_metadata())
     observation["cameraObserved"]={"lens":scene.camera.data.lens,"sensor":scene.camera.data.sensor_width,"sensorFit":scene.camera.data.sensor_fit,
                                   "clipStart":scene.camera.data.clip_start,"clipEnd":scene.camera.data.clip_end,
                                   "width":scene.render.resolution_x,"height":scene.render.resolution_y,"fps":scene.render.fps}

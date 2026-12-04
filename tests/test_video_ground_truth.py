@@ -7,7 +7,7 @@ import pytest
 from fox3d.ids import stable_hash,sha256_bytes
 from fox3d.platform import Platform
 from fox3d.product_truth import run_phase_841_scenario,write_occupancy_png
-from fox3d.video_recipe import make_recipe,validate_recipe,frame_plan,articulation_gate,ROLES
+from fox3d.video_recipe import make_recipe,validate_recipe,frame_plan,articulation_gate,fixture_worker_metadata,ROLES
 from fox3d.video_ground_truth import freeze_authority,validate_manifest,validate_observation,reopen_sequence,write_json,check_authority
 from fox3d.video_gateway import H3MaxAdapter,LTX25Adapter,qa_candidate,VideoCandidateStore
 
@@ -565,6 +565,92 @@ def test_resealed_placement_body_cannot_keep_the_old_hash(bundle):
     authority['authorityHash']=stable_hash({k:v for k,v in authority.items() if k!='authorityHash'})
     with pytest.raises(ValueError,match='placement_hash_mismatch'):
         check_authority(authority,authority['authorityHash'])
+
+
+def _fixture_spec_for(identity):
+    from pathlib import Path
+    from fox3d.articulation_authority import seal_articulation_spec
+    raw=json.loads((Path(__file__).parent/'fixtures'/'articulation'/'round2_authorities.json').read_text(encoding='utf-8'))[0]
+    record={k:copy.deepcopy(v) for k,v in raw.items() if k!='authorityHash'}
+    record['identity']={key:identity[key] for key in ('tenantId','productId','sku','productVersion','engineeringHash')}
+    return seal_articulation_spec(record)
+
+
+def _door_sequence(bundle,tmp_path):
+    b=bundle
+    spec=_fixture_spec_for(b['a']['identity'])
+    a=freeze_authority(b['plat'],b['source'],sku=b['a']['identity']['sku'],product_version=b['a']['identity']['productVersion'],
+                       instruction_sha='a'*40,code_sha='b'*40,generation_id='door-fixture',fps=1,width=32,height=32,
+                       allow_mock=True,kind='DOOR_OPEN_8S',fixture_authority=spec)
+    check_authority(a,a['authorityHash'])
+    jid='door-job'
+    frames=[]
+    for i in range(a['recipe']['frameCount']):
+        plan=frame_plan(a['recipe'],i,a);plan.pop('location')
+        plan.update(objects=copy.deepcopy(a['objects']),identity=copy.deepcopy(a['identity']),blenderJobId=jid)
+        artifacts={}
+        for role,ext in ROLES.items():
+            file=tmp_path/f'door_{i}_{role}.{ext}'
+            if ext=='exr':file.write_bytes(b'v/1\x01'+role.encode()+b'MOCK_EXR')
+            else:write_occupancy_png(file,width=32,height=32,kind=role,seed='fixture')
+            data=file.read_bytes()
+            obj=b['plat'].dam.put(tenant_id=a['identity']['tenantId'],kind='video_ground_truth',name=file.name,data=data,
+                                  metadata={'jobId':jid,'identity':a['identity'],'frame':i,'role':role,'authorityHash':a['authorityHash']})
+            artifacts[role]={'path':obj.path,'sha256':obj.sha256,'size':len(data),'dam':asdict(obj)}
+        plan['artifacts']=artifacts;frames.append(plan)
+    obs={'identity':copy.deepcopy(a['identity']),'authorityHash':a['authorityHash'],'blenderJobId':jid,'frames':copy.deepcopy(frames),
+         'appliedPlacements':[copy.deepcopy(a['identity'])],'usedMock':True,'realBlender':False,
+         'reopened':[{'index':i,'cameraMatrix':frames[i]['cameraMatrix'],'objects':frames[i]['objects']} for i in (0,4,7)]}
+    obs.update(fixture_worker_metadata())
+    body={'frames':frames,'blenderJobId':jid,'blenderVersion':'MOCK','device':'MOCK','usedMock':True,
+          'videoGroundTruthReady':False,'heroOrbitReal':False,'visionQaReady':False,'globalProductionReady':False}
+    body.update(fixture_worker_metadata())
+    receipt={'authorityHash':a['authorityHash'],'jobId':jid,'observation':obs,'supportArtifacts':{},'manifestBody':body}
+    rs=stable_hash(receipt)
+    m={'schema':'VIDEO_GROUND_TRUTH_MANIFEST_V1','authorityHash':a['authorityHash'],'instructionSha':a['instructionSha'],'codeSha':a['codeSha'],
+       'generationId':a['generationId'],'identity':a['identity'],'recipe':a['recipe'],'receiptHash':rs,**body}
+    m['manifestHash']=stable_hash(m)
+    directory=tmp_path/'door-sequence'
+    for name,value in [('authority.json',a),('receipt.json',receipt),('VIDEO_GROUND_TRUTH_MANIFEST.json',m)]:write_json(directory/name,value)
+    return dict(a=a,receipt=receipt,rs=rs,m=m,directory=directory,spec=spec)
+
+
+def test_fixture_door_manifest_keeps_real_and_live_closed(bundle,tmp_path):
+    built=_door_sequence(bundle,tmp_path)
+    assert validate_manifest(built['m'],authority=built['a'],authority_seal=built['a']['authorityHash'],receipt=built['receipt'],receipt_seal=built['rs'],dam=bundle['plat'].dam)==[]
+    m=reopen_sequence(built['directory'],authority_seal=built['a']['authorityHash'],receipt_seal=built['rs'])
+    assert m['doorOpenReal'] is False and m['authorityKind']=='FIXTURE_AUTHORITY'
+    assert m['liveProviderReady'] is False and m['liveH3MaxProviderReady'] is False and m['liveLtx25ProviderReady'] is False
+    assert m['videoGroundTruthReady'] is False and m['usedMock'] is True
+    assert m['frames'][0]['articulation'][0]['angleDeg']==0.0
+    assert m['frames'][-1]['articulation'][0]['angleDeg']==60.0
+    assert m['frames'][0]['objects']==built['a']['objects']
+    for adapter in (H3MaxAdapter(),LTX25Adapter()):
+        request=adapter.request_package(built['directory'],authority_seal=built['a']['authorityHash'],receipt_seal=built['rs'])
+        assert request['liveProviderReady'] is False and request['liveH3MaxProviderReady'] is False and request['liveLtx25ProviderReady'] is False
+        submitted=adapter.submit(request)
+        assert submitted['networkExecuted'] is False and submitted['liveProviderReady'] is False
+        assert submitted['status']=='BLOCKED_PROVIDER_RUNTIME'
+    forged=copy.deepcopy(built['receipt']);forged['observation']['frames'][3]['articulation'][0]['angleDeg']=12.0
+    forged['manifestBody']['frames'][3]['articulation'][0]['angleDeg']=12.0
+    seal=stable_hash(forged)
+    manifest=copy.deepcopy(built['m']);manifest.update(forged['manifestBody']);manifest['receiptHash']=seal
+    manifest['manifestHash']=stable_hash({k:v for k,v in manifest.items() if k!='manifestHash'})
+    errors=validate_manifest(manifest,authority=built['a'],authority_seal=built['a']['authorityHash'],receipt=forged,receipt_seal=seal,dam=bundle['plat'].dam)
+    assert any('articulation' in item for item in errors)
+
+
+def test_door_without_fixture_and_foreign_fixture_stay_blocked(bundle):
+    blocked=freeze_authority(bundle['plat'],bundle['source'],sku=bundle['a']['identity']['sku'],product_version=1,
+                             instruction_sha='a'*40,code_sha='b'*40,generation_id='door-blocked',fps=1,width=32,height=32,
+                             allow_mock=True,kind='DOOR_OPEN_8S')
+    with pytest.raises(ValueError,match='BLOCKED_ARTICULATION_AUTHORITY'):
+        check_authority(blocked,blocked['authorityHash'])
+    foreign=_fixture_spec_for({**bundle['a']['identity'],'sku':'OTHER-SKU'})
+    with pytest.raises(ValueError,match='BLOCKED_ARTICULATION_AUTHORITY'):
+        freeze_authority(bundle['plat'],bundle['source'],sku=bundle['a']['identity']['sku'],product_version=1,
+                         instruction_sha='a'*40,code_sha='b'*40,generation_id='door-foreign',fps=1,width=32,height=32,
+                         allow_mock=True,kind='DOOR_OPEN_8S',fixture_authority=foreign)
 
 
 def test_artwork_file_bytes_must_match_sealed_record(bundle):

@@ -6,6 +6,7 @@ import importlib.util
 import math
 from pathlib import Path
 
+from fox3d.articulation_authority import AuthorityBlocked, verify_articulation_spec
 from fox3d.ids import stable_hash
 
 DURATIONS = {"HERO_ORBIT_8S": 8, "DOOR_OPEN_8S": 8, "ARTWORK_DETAIL_6S": 6,
@@ -165,7 +166,91 @@ def validate_recipe(recipe, engineering):
         raise ValueError("recipe_semantics_or_hash")
 
 
-def frame_plan(recipe, index):
+def _reject_real_door_claim(value):
+    if type(value) is not dict:
+        return
+    if value.get("doorOpenReal") is True or value.get("liveProviderReady") is True:
+        raise ValueError("BLOCKED_ARTICULATION_AUTHORITY")
+    if value.get("liveH3MaxProviderReady") is True or value.get("liveLtx25ProviderReady") is True:
+        raise ValueError("BLOCKED_ARTICULATION_AUTHORITY")
+    if value.get("claim") == "REAL":
+        raise ValueError("BLOCKED_ARTICULATION_AUTHORITY")
+    kind = value.get("authorityKind")
+    if type(kind) is str and kind != "FIXTURE_AUTHORITY":
+        raise ValueError("BLOCKED_ARTICULATION_AUTHORITY")
+
+
+def _fixture_record(authority):
+    if authority.get("schema") == "ARTICULATION_SPEC_V1":
+        return authority
+    record = authority.get("articulationAuthority")
+    if type(record) is dict and record.get("schema") == "ARTICULATION_SPEC_V1":
+        return record
+    return None
+
+
+def validate_fixture_authority(authority):
+    """Accept one sealed synthetic FIXTURE spec. Measured or real-door claims fail closed.
+
+    A ready flag, pivot guess, or live-provider bit cannot opt in. The returned
+    snapshot is planning authority only: doorOpenReal stays false.
+    """
+    if type(authority) is not dict:
+        raise ValueError("BLOCKED_ARTICULATION_AUTHORITY")
+    _reject_real_door_claim(authority)
+    record = _fixture_record(authority)
+    if type(record) is not dict:
+        raise ValueError("BLOCKED_ARTICULATION_AUTHORITY")
+    _reject_real_door_claim(record)
+    try:
+        verified = verify_articulation_spec(copy.deepcopy(record))
+    except AuthorityBlocked as exc:
+        raise ValueError("BLOCKED_ARTICULATION_AUTHORITY") from exc
+    if verified["authoritySource"]["kind"] != "FIXTURE_AUTHORITY":
+        raise ValueError("BLOCKED_ARTICULATION_AUTHORITY")
+    if authority.get("schema") != "ARTICULATION_SPEC_V1":
+        ident = authority.get("identity")
+        if type(ident) is not dict:
+            raise ValueError("BLOCKED_ARTICULATION_AUTHORITY")
+        spec = verified["identity"]
+        for key in ("tenantId", "productId", "sku", "productVersion", "engineeringHash"):
+            if ident.get(key) != spec[key]:
+                raise ValueError("BLOCKED_ARTICULATION_AUTHORITY")
+    return verified
+
+
+def _door_poses(recipe, index, spec):
+    u = index/max(1, recipe["frameCount"]-1)
+    u = u*u*(3-2*u)
+    poses = []
+    for row in sorted(spec["components"], key=lambda item: item["componentId"]):
+        angle = row["closedAngleDeg"]*(1-u)+row["openAngleDeg"]*u
+        poses.append({
+            "componentId": row["componentId"], "objectName": row["objectName"],
+            "parentComponentId": row["parentComponentId"], "angleDeg": angle,
+            "closedAngleDeg": row["closedAngleDeg"], "openAngleDeg": row["openAngleDeg"],
+            "pivot": list(row["pivot"]), "axis": list(row["axis"]),
+            "authorityKind": "FIXTURE_AUTHORITY", "doorOpenReal": False,
+        })
+    return poses
+
+
+def articulation_matches(actual, expected):
+    if type(actual) is not list or len(actual) != len(expected):
+        return False
+    for got, want in zip(actual, expected):
+        if type(got) is not dict or set(got) != set(want):
+            return False
+        for key, value in want.items():
+            if key in ("angleDeg", "closedAngleDeg", "openAngleDeg", "pivot", "axis"):
+                if not close_numbers(got[key], value):
+                    return False
+            elif got[key] != value:
+                return False
+    return True
+
+
+def frame_plan(recipe, index, authority=None):
     integer(index, 0, recipe["frameCount"]-1, "frame")
     u = index/max(1, recipe["frameCount"]-1); u = u*u*(3-2*u)
     a, b = recipe["camera"]["keyframes"]
@@ -174,16 +259,27 @@ def frame_plan(recipe, index):
     location = [recipe["camera"]["lookAt"][0]+radius*math.sin(angle), recipe["camera"]["lookAt"][1]-radius*math.cos(angle), mix("elevation")]
     lens = recipe["camera"]["focalLengthMm"]; sensor = recipe["camera"]["sensorWidthMm"]
     f = recipe["width"]*lens/sensor
+    articulation = []
+    if recipe["recipeId"] == "DOOR_OPEN_8S" and authority is not None:
+        articulation = _door_poses(recipe, index, validate_fixture_authority(authority))
     return {"index": index, "timestamp": index/recipe["fps"], "location": location,
             "cameraMatrix": camera_matrix(location, recipe["camera"]["lookAt"]),
             "intrinsics": [[f, 0., recipe["width"]/2], [0., f, recipe["height"]/2], [0., 0., 1.]],
-            "productMatrix": identity_matrix(), "articulation": []}
+            "productMatrix": identity_matrix(), "articulation": articulation}
+
+
+def fixture_worker_metadata():
+    """Worker/manifest marks for a fixture door plan. Never a real or live claim."""
+    return {"doorOpenReal": False, "authorityKind": "FIXTURE_AUTHORITY", "liveProviderReady": False,
+            "liveH3MaxProviderReady": False, "liveLtx25ProviderReady": False}
 
 
 def articulation_gate(recipe, authority):
-    # Main does not expose independently validated hinge or assembly authority.
-    # Caller/worker metadata, including a claimed pivot or ready flag, cannot opt in.
-    if recipe["recipeId"] == "DOOR_OPEN_8S":
-        raise ValueError("BLOCKED_ARTICULATION_AUTHORITY")
+    # Assembly motion still has no independent authority. A guessed pivot, axis,
+    # ready flag, or REAL claim cannot opt in. DOOR_OPEN_8S plans only from a
+    # sealed synthetic FIXTURE spec; that plan is not a measured door open.
     if recipe["recipeId"] == "ASSEMBLY_EXPLODE_10S":
         raise ValueError("BLOCKED_ASSEMBLY_AUTHORITY")
+    if recipe["recipeId"] == "DOOR_OPEN_8S":
+        return validate_fixture_authority(authority)
+    return None
