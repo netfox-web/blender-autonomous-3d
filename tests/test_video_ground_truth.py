@@ -7,7 +7,7 @@ import pytest
 from fox3d.ids import stable_hash,sha256_bytes
 from fox3d.platform import Platform
 from fox3d.product_truth import run_phase_841_scenario,write_occupancy_png
-from fox3d.video_recipe import make_recipe,validate_recipe,frame_plan,articulation_gate,fixture_worker_metadata,ROLES,door_world_matrix,close_numbers
+from fox3d.video_recipe import make_recipe,validate_recipe,frame_plan,articulation_gate,fixture_worker_metadata,ROLES,door_world_matrix,handle_world_matrix,close_numbers,validate_fixture_authority
 from fox3d.video_ground_truth import freeze_authority,validate_manifest,validate_observation,reopen_sequence,write_json,check_authority
 from fox3d.video_gateway import H3MaxAdapter,LTX25Adapter,qa_candidate,VideoCandidateStore
 
@@ -567,18 +567,56 @@ def test_resealed_placement_body_cannot_keep_the_old_hash(bundle):
         check_authority(authority,authority['authorityHash'])
 
 
-def _fixture_spec_for(identity):
+def _fixture_spec_for(identity, engineering):
+    """Seal a FIXTURE whose closed poses are this engineering's frozen door matrices."""
     from pathlib import Path
-    from fox3d.articulation_authority import seal_articulation_spec
+    from fox3d.articulation_authority import seal_articulation_spec, parent_pose_matrix
+    from fox3d.video_recipe import expected_objects
     raw=json.loads((Path(__file__).parent/'fixtures'/'articulation'/'round2_authorities.json').read_text(encoding='utf-8'))[0]
+    template=raw['components'][0]
+    objects=expected_objects(engineering)
+    components=[]
+    for part in engineering['components']:
+        if part.get('role')!='door':
+            continue
+        row=copy.deepcopy(template)
+        closed=objects[part['partName']]['matrix']
+        row['componentId']=part['partId']
+        row['objectName']=part['partName']
+        row['pivot']=[closed[0][3]-objects[part['partName']]['dimensions'][0], closed[1][3], closed[2][3]]
+        row['closedLocalTransform']=closed
+        row['openLocalTransform']=parent_pose_matrix(row, row['openAngleDeg'])
+        components.append(row)
     record={k:copy.deepcopy(v) for k,v in raw.items() if k!='authorityHash'}
     record['identity']={key:identity[key] for key in ('tenantId','productId','sku','productVersion','engineeringHash')}
+    record['components']=components
+    return seal_articulation_spec(record)
+
+
+def _reseal_fixture(spec, mutate):
+    from fox3d.articulation_authority import seal_articulation_spec
+    record={k:copy.deepcopy(v) for k,v in spec.items() if k!='authorityHash'}
+    if mutate=='translate':
+        for row in record['components']:
+            row['pivot']=[value+10.0 for value in row['pivot']]
+            for key in ('closedLocalTransform','openLocalTransform'):
+                for axis in range(3):
+                    row[key][axis][3]+=10.0
+    elif mutate=='swap_id':
+        rows=record['components']
+        rows[0]['componentId'],rows[1]['componentId']=rows[1]['componentId'],rows[0]['componentId']
+    elif mutate=='rename':
+        record['components'][0]['objectName']='NOT_A_DOOR'
+    elif mutate=='drop':
+        record['components'].pop()
+    else:
+        raise AssertionError(mutate)
     return seal_articulation_spec(record)
 
 
 def _door_sequence(bundle,tmp_path):
     b=bundle
-    spec=_fixture_spec_for(b['a']['identity'])
+    spec=_fixture_spec_for(b['a']['identity'], b['a']['engineering'])
     a=freeze_authority(b['plat'],b['source'],sku=b['a']['identity']['sku'],product_version=b['a']['identity']['productVersion'],
                        instruction_sha='a'*40,code_sha='b'*40,generation_id='door-fixture',fps=1,width=32,height=32,
                        allow_mock=True,kind='DOOR_OPEN_8S',fixture_authority=spec)
@@ -590,7 +628,11 @@ def _door_sequence(bundle,tmp_path):
         plan=frame_plan(a['recipe'],i,a);plan.pop('location')
         objects=copy.deepcopy(a['objects'])
         for pose in plan['articulation']:
-            objects[pose['objectName']]['matrix']=door_world_matrix(plan['productMatrix'],rows[pose['objectName']],pose['angleDeg'])
+            row=rows[pose['objectName']]
+            objects[pose['objectName']]['matrix']=door_world_matrix(plan['productMatrix'],row,pose['angleDeg'])
+            handle=pose['objectName']+'.HANDLE'
+            if handle in a['objects']:
+                objects[handle]['matrix']=handle_world_matrix(plan['productMatrix'],row,pose['angleDeg'],a['objects'][handle]['matrix'])
         plan.update(objects=objects,identity=copy.deepcopy(a['identity']),blenderJobId=jid)
         artifacts={}
         for role,ext in ROLES.items():
@@ -632,6 +674,7 @@ def test_fixture_door_manifest_keeps_real_and_live_closed(bundle,tmp_path):
     closed=door_world_matrix(m['frames'][0]['productMatrix'],row,0.0)
     opened=door_world_matrix(m['frames'][-1]['productMatrix'],row,60.0)
     assert close_numbers(m['frames'][0]['objects']['DOOR_1']['matrix'],closed)
+    assert close_numbers(m['frames'][0]['objects']['DOOR_1']['matrix'],built['a']['objects']['DOOR_1']['matrix'])
     assert close_numbers(m['frames'][-1]['objects']['DOOR_1']['matrix'],opened)
     assert not close_numbers(opened,closed)
     fixed=next(name for name in built['a']['objects'] if name not in {item['objectName'] for item in built['spec']['components']})
@@ -674,6 +717,45 @@ def _park_doors(built, receipt, matrix_for):
             frame['objects'][name]['matrix']=matrix_for(name, frame)
 
 
+def test_door_handle_follows_authorized_pose(bundle,tmp_path):
+    built=_door_sequence(bundle,tmp_path)
+    assert validate_manifest(built['m'],authority=built['a'],authority_seal=built['a']['authorityHash'],receipt=built['receipt'],receipt_seal=built['rs'],dam=bundle['plat'].dam)==[]
+    row=next(item for item in built['spec']['components'] if item['objectName']=='DOOR_1')
+    handle='DOOR_1.HANDLE'
+    rest=built['a']['objects'][handle]['matrix']
+    first,last=built['m']['frames'][0],built['m']['frames'][-1]
+    assert close_numbers(first['objects'][handle]['matrix'],rest)
+    opened=handle_world_matrix(last['productMatrix'],row,60.0,rest)
+    assert close_numbers(last['objects'][handle]['matrix'],opened)
+    assert not close_numbers(opened,rest)
+    other=next(item for item in built['spec']['components'] if item['objectName']=='DOOR_2')
+    other_rest=built['a']['objects']['DOOR_2.HANDLE']['matrix']
+    other_opened=handle_world_matrix(last['productMatrix'],other,60.0,other_rest)
+    assert close_numbers(last['objects']['DOOR_2.HANDLE']['matrix'],other_opened)
+    assert not close_numbers(other_opened,opened)
+    panel=next(part['partName'] for part in built['a']['engineering']['components'] if part['role']=='left')
+    assert last['objects'][panel]==built['a']['objects'][panel]
+    hinge='DOOR_1.HINGE'
+    assert last['objects'][hinge]==built['a']['objects'][hinge]
+
+
+def test_unmoved_handle_fails_validation(bundle,tmp_path):
+    built=_door_sequence(bundle,tmp_path)
+    forged=copy.deepcopy(built['receipt'])
+    names=[row['objectName']+'.HANDLE' for row in built['spec']['components']]
+    rest=built['a']['objects']
+    for frame in forged['observation']['frames']:
+        for name in names:
+            frame['objects'][name]['matrix']=copy.deepcopy(rest[name]['matrix'])
+    for item in forged['observation']['reopened']:
+        for name in names:
+            item['objects'][name]['matrix']=copy.deepcopy(rest[name]['matrix'])
+    errors=validate_observation(built['a'],forged['observation'],job_id='door-job')
+    assert 'handle_unmoved' in errors
+    assert 'handle_matrix' in errors
+    assert 'reopen_handle' in errors
+
+
 def test_unmoved_door_fails_validation(bundle,tmp_path):
     built=_door_sequence(bundle,tmp_path)
     parked=copy.deepcopy(built['receipt'])
@@ -700,13 +782,41 @@ def test_reopened_door_left_closed_fails(bundle,tmp_path):
     assert 'reopen_door' in errors
 
 
+def _freeze_door(bundle, spec, generation_id):
+    b=bundle
+    return freeze_authority(b['plat'],b['source'],sku=b['a']['identity']['sku'],product_version=b['a']['identity']['productVersion'],
+                            instruction_sha='a'*40,code_sha='b'*40,generation_id=generation_id,fps=1,width=32,height=32,
+                            allow_mock=True,kind='DOOR_OPEN_8S',fixture_authority=spec)
+
+
+@pytest.mark.parametrize('mutate', ['translate', 'swap_id', 'rename', 'drop'])
+def test_fixture_closed_pose_and_mapping_must_match_engineering(bundle, mutate):
+    spec=_fixture_spec_for(bundle['a']['identity'], bundle['a']['engineering'])
+    shifted=_reseal_fixture(spec, mutate)
+    if mutate=='translate':
+        assert shifted['identity']['engineeringHash']==spec['identity']['engineeringHash']
+        assert validate_fixture_authority(shifted)['authorityHash']==shifted['authorityHash']
+    with pytest.raises(ValueError, match='BLOCKED_ARTICULATION_AUTHORITY'):
+        _freeze_door(bundle, shifted, 'door-'+mutate)
+    forged=copy.deepcopy(_freeze_door(bundle, spec, 'door-bound-'+mutate))
+    forged['articulationAuthority']=shifted
+    forged['authorityHash']=stable_hash({k:v for k,v in forged.items() if k!='authorityHash'})
+    with pytest.raises(ValueError, match='BLOCKED_ARTICULATION_AUTHORITY'):
+        check_authority(forged, forged['authorityHash'])
+    observation={'frames':[{} for _ in range(forged['recipe']['frameCount'])],
+                 'appliedPlacements':[copy.deepcopy(forged['identity'])]}
+    observation.update(fixture_worker_metadata())
+    with pytest.raises(ValueError, match='BLOCKED_ARTICULATION_AUTHORITY'):
+        validate_observation(forged, observation, job_id='door-job')
+
+
 def test_door_without_fixture_and_foreign_fixture_stay_blocked(bundle):
     blocked=freeze_authority(bundle['plat'],bundle['source'],sku=bundle['a']['identity']['sku'],product_version=1,
                              instruction_sha='a'*40,code_sha='b'*40,generation_id='door-blocked',fps=1,width=32,height=32,
                              allow_mock=True,kind='DOOR_OPEN_8S')
     with pytest.raises(ValueError,match='BLOCKED_ARTICULATION_AUTHORITY'):
         check_authority(blocked,blocked['authorityHash'])
-    foreign=_fixture_spec_for({**bundle['a']['identity'],'sku':'OTHER-SKU'})
+    foreign=_fixture_spec_for({**bundle['a']['identity'],'sku':'OTHER-SKU'}, bundle['a']['engineering'])
     with pytest.raises(ValueError,match='BLOCKED_ARTICULATION_AUTHORITY'):
         freeze_authority(bundle['plat'],bundle['source'],sku=bundle['a']['identity']['sku'],product_version=1,
                          instruction_sha='a'*40,code_sha='b'*40,generation_id='door-foreign',fps=1,width=32,height=32,

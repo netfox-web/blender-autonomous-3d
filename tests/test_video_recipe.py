@@ -10,14 +10,18 @@ from fox3d.articulation_authority import seal_articulation_spec
 from fox3d.articulation_authority import parent_pose_matrix
 from fox3d.video_recipe import (
     MAX_EXTENT_MM,
+    articulated_local_poses,
     articulation_gate,
+    attached_handle_matrix,
     close_numbers,
     door_world_matrix,
     expected_objects,
     fixture_worker_metadata,
     frame_plan,
+    handle_world_matrix,
     identity_matrix,
     make_recipe,
+    require_fixture_closed_geometry,
     validate_fixture_authority,
 )
 
@@ -210,6 +214,92 @@ def test_measured_and_assembly_stay_blocked(cabinet):
         articulation_gate(recipe, measured)
     with pytest.raises(ValueError, match="BLOCKED_ASSEMBLY_AUTHORITY"):
         articulation_gate(_recipe(cabinet, "ASSEMBLY_EXPLODE_10S", fps=1), _fixture_spec())
+
+
+def _matching_fixture(cabinet):
+    from fox3d.parametric import CabinetSpec
+
+    engineering = cabinet["engineering"]
+    raw = _fixture_spec()
+    template = raw["components"][0]
+    objects = expected_objects(engineering)
+    components = []
+    for part in engineering["components"]:
+        if part.get("role") != "door":
+            continue
+        row = copy.deepcopy(template)
+        closed = objects[part["partName"]]["matrix"]
+        row["componentId"] = part["partId"]
+        row["objectName"] = part["partName"]
+        row["pivot"] = [closed[0][3] - objects[part["partName"]]["dimensions"][0], closed[1][3], closed[2][3]]
+        row["closedLocalTransform"] = closed
+        row["openLocalTransform"] = parent_pose_matrix(row, row["openAngleDeg"])
+        components.append(row)
+    identity = {
+        "tenantId": engineering["tenantId"],
+        "productId": engineering["productId"],
+        "sku": "RECIPE-SKU",
+        "productVersion": 1,
+        "engineeringHash": CabinetSpec.model_validate(engineering).engineering_hash(),
+    }
+    record = {key: copy.deepcopy(value) for key, value in raw.items() if key != "authorityHash"}
+    record["identity"] = identity
+    record["components"] = components
+    return seal_articulation_spec(record), objects
+
+
+def test_fixture_closed_geometry_rejects_shifted_and_malformed_engineering(cabinet):
+    spec, objects = _matching_fixture(cabinet)
+    assert require_fixture_closed_geometry(spec, cabinet["engineering"])["authorityHash"] == spec["authorityHash"]
+    assert close_numbers(spec["components"][0]["closedLocalTransform"], objects[spec["components"][0]["objectName"]]["matrix"])
+    shifted = {key: copy.deepcopy(value) for key, value in spec.items() if key != "authorityHash"}
+    for row in shifted["components"]:
+        row["pivot"] = [value + 10.0 for value in row["pivot"]]
+        for key in ("closedLocalTransform", "openLocalTransform"):
+            for axis in range(3):
+                row[key][axis][3] += 10.0
+    sealed = seal_articulation_spec(shifted)
+    assert sealed["identity"]["engineeringHash"] == spec["identity"]["engineeringHash"]
+    assert validate_fixture_authority(sealed)["authorityHash"] == sealed["authorityHash"]
+    with pytest.raises(ValueError, match="BLOCKED_ARTICULATION_AUTHORITY"):
+        require_fixture_closed_geometry(sealed, cabinet["engineering"])
+    for bad in (None, {}, {"components": None}, {"components": "doors"}):
+        with pytest.raises(ValueError, match="BLOCKED_ARTICULATION_AUTHORITY"):
+            require_fixture_closed_geometry(spec, bad)
+
+
+def test_handle_world_matrix_applies_the_door_rigid_delta():
+    row = next(item for item in _fixture_spec()["components"] if item["objectName"] == "DOOR_1")
+    rest = identity_matrix([
+        row["closedLocalTransform"][0][3] + 0.07,
+        row["closedLocalTransform"][1][3] - 0.02,
+        row["closedLocalTransform"][2][3],
+    ])
+    closed = handle_world_matrix(identity_matrix(), row, row["closedAngleDeg"], rest)
+    assert close_numbers(closed, rest)
+    opened = handle_world_matrix(identity_matrix(), row, row["openAngleDeg"], rest)
+    assert not close_numbers(opened, rest)
+    door_open = parent_pose_matrix(row, row["openAngleDeg"])
+    offset = [rest[index][3] - row["closedLocalTransform"][index][3] for index in range(3)]
+    rotated = [sum(door_open[index][column] * offset[column] for column in range(3)) for index in range(3)]
+    assert [opened[index][3] for index in range(3)] == pytest.approx([door_open[index][3] + rotated[index] for index in range(3)])
+    for index in range(3):
+        for column in range(3):
+            assert opened[index][column] == pytest.approx(door_open[index][column])
+    poses = [{"objectName": row["objectName"], "angleDeg": row["openAngleDeg"]}]
+    planned = dict(articulated_local_poses(poses, {row["objectName"]: row}, {row["objectName"] + ".HANDLE": {"matrix": rest}}))
+    assert close_numbers(planned[row["objectName"] + ".HANDLE"], attached_handle_matrix(row, row["openAngleDeg"], rest))
+    assert not close_numbers(planned[row["objectName"] + ".HANDLE"], rest)
+    with pytest.raises(ValueError, match="door_object_missing"):
+        articulated_local_poses(poses, {}, {row["objectName"] + ".HANDLE": {"matrix": rest}})
+    with pytest.raises(ValueError, match="door_object_missing"):
+        articulated_local_poses([{"objectName": row["objectName"], "angleDeg": True}], {row["objectName"]: row}, {})
+    with pytest.raises(ValueError, match="door_object_missing"):
+        articulated_local_poses([{"objectName": row["objectName"]}], {row["objectName"]: row}, {})
+    with pytest.raises(ValueError, match="door_handle_missing"):
+        articulated_local_poses(poses, {row["objectName"]: row}, {row["objectName"] + ".HANDLE": {"matrix": None}})
+    without = dict(articulated_local_poses(poses, {row["objectName"]: row}, {}))
+    assert row["objectName"] + ".HANDLE" not in without
 
 
 def test_foreign_video_identity_cannot_borrow_fixture(cabinet):
