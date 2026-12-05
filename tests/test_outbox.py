@@ -1141,3 +1141,39 @@ def test_reconcile_abort_blocked_during_claim_probe_does_not_finalize(tmp_path: 
     assert journal.list("ta") == []
     assert not outbox._path(tx_id).exists()
 
+
+@pytest.mark.parametrize("field", ["tenantId", "tenant_id", "both"])
+def test_inspect_conflicting_tenants_blocks_each_claim_without_leaking(tmp_path: Path, field: str) -> None:
+    outbox = CommitOutbox(tmp_path / "tx")
+    tx = outbox.prepare(_make_event(1, tenant_id="alpha"))
+    path = outbox._path(tx["txId"])
+    rec = read_json(path)
+    if field == "tenantId":
+        rec["tenantId"] = "beta"
+    elif field == "tenant_id":
+        rec["event"]["tenant_id"] = "beta"
+    else:
+        rec["event"]["tenantId"] = "beta"
+    atomic_write_json(path, rec)
+
+    for box in (outbox, CommitOutbox(outbox.root)):
+        for tenant in ("alpha", "beta"):
+            assert box.inspect_tenant_transactions(tenant_id=tenant) == {
+                "open": [], "blockedEvidence": True, "anomalyCount": 1
+            }
+        assert box.inspect_tenant_transactions(tenant_id="other")["blockedEvidence"] is False
+
+
+def test_corrupt_read_does_not_replace_trusted_tenant_hint(tmp_path: Path) -> None:
+    box = CommitOutbox(tmp_path / "tx")
+    tx = box.prepare(_make_event(1, tenant_id="alpha"))
+    path = box._path(tx["txId"])
+    rec = read_json(path)
+    rec["tenantId"] = "beta"
+    rec["event"]["tenant_id"] = "beta"
+    atomic_write_json(path, rec)
+    assert box.inspect_tenant_transactions(tenant_id="beta")["blockedEvidence"]
+    assert box.inspect_tenant_transactions(tenant_id="alpha")["anomalyCount"] == 1
+    path.write_text("{broken", encoding="utf-8")
+    assert box.inspect_tenant_transactions(tenant_id="alpha")["anomalyCount"] == 1
+    assert not box.inspect_tenant_transactions(tenant_id="beta")["blockedEvidence"]

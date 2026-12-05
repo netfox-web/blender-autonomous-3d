@@ -28,16 +28,12 @@ _OPEN_STATUSES = {PREPARED, BUSINESS_COMMITTED}
 _KNOWN_STATUSES = _OPEN_STATUSES | {ABORTED, COMMITTED}
 
 
-def _tx_resolved_tenant_id(rec: dict[str, Any]) -> str | None:
-    tid = rec.get("tenantId")
-    if isinstance(tid, str) and tid:
-        return tid
+def _tx_tenant_ids(rec: dict[str, Any]) -> set[str]:
     event = rec.get("event")
+    values = [rec.get("tenantId")]
     if isinstance(event, dict):
-        nested = event.get("tenant_id") or event.get("tenantId")
-        if isinstance(nested, str) and nested:
-            return nested
-    return None
+        values.extend((event.get("tenant_id"), event.get("tenantId")))
+    return {value for value in values if isinstance(value, str) and value}
 
 
 def _tx_record_integrity_ok(rec: dict[str, Any]) -> bool:
@@ -134,9 +130,9 @@ class CommitOutbox:
         self._tx_tenant_hint: dict[str, str] = {}
 
     def _remember_tx_tenant(self, path: Path, rec: dict[str, Any]) -> None:
-        tid = _tx_resolved_tenant_id(rec)
-        if isinstance(tid, str) and tid:
-            self._tx_tenant_hint[path.stem] = tid
+        tenants = _tx_tenant_ids(rec)
+        if len(tenants) == 1 and _tx_record_integrity_ok(rec):
+            self._tx_tenant_hint.setdefault(path.stem, next(iter(tenants)))
 
     def _forget_tx_tenant(self, path: Path) -> None:
         self._tx_tenant_hint.pop(path.stem, None)
@@ -530,17 +526,23 @@ class CommitOutbox:
                     elif hinted is None:
                         load_failed = True
                     continue
-                self._remember_tx_tenant(path, rec)
-                resolved_tenant = _tx_resolved_tenant_id(rec)
-                if resolved_tenant is None:
+                tenants = _tx_tenant_ids(rec)
+                hinted = self._tx_tenant_hint.get(path.stem)
+                intact = _tx_record_integrity_ok(rec)
+                if hinted is not None:
+                    tenants.add(hinted)
+                if not tenants:
                     if rec:
                         anomalies += 1
                     continue
-                if resolved_tenant != tenant_id:
+                if tenant_id not in tenants:
                     continue
-                intact = _tx_record_integrity_ok(rec)
+                if len(tenants) != 1 or not intact:
+                    anomalies += 1
+                    continue
+                self._remember_tx_tenant(path, rec)
                 status = rec.get("status")
-                if isinstance(status, str) and status in _OPEN_STATUSES and intact:
+                if isinstance(status, str) and status in _OPEN_STATUSES:
                     open_rows.append(rec)
                 else:
                     anomalies += 1
