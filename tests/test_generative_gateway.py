@@ -118,3 +118,21 @@ def test_fixture_rejects_cross_tenant_and_tampered_brief():
                                     ("a", brief, {**source, "tenantId": "b"})]:
         assert gateway.generate_lifestyle_candidate(tenant_id=tenant, request_id="id", mode="IMAGE",
                                                     brief=candidate, pack=pack)["status"] == "REJECT"
+
+
+def test_fixture_adapter_failure_is_cached_without_leaking_error():
+    from fox3d.content_factory import canonical_lifestyle_briefs
+    class BrokenAdapter:
+        calls = 0
+        def generate(self, **kwargs):
+            self.calls += 1
+            raise ValueError("private internal detail")
+    pack = {"tenantId": "a", "renderPackId": "rp", "engineeringHash": "eng"}
+    adapter = BrokenAdapter()
+    gateway = GenerativeRenderGateway(None, fixture_adapter=adapter)
+    kwargs = dict(tenant_id="a", request_id="r", mode="IMAGE", pack=pack,
+                  brief=canonical_lifestyle_briefs(pack)["ENTRYWAY"])
+    first = gateway.generate_lifestyle_candidate(**kwargs)
+    assert gateway.generate_lifestyle_candidate(**kwargs) == first
+    assert first["status"] == "REJECT" and "private internal detail" not in str(first)
+    assert adapter.calls == 1

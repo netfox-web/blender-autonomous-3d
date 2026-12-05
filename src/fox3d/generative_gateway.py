@@ -8,9 +8,7 @@ import json
 import threading
 from typing import Any
 
-from fox3d.ids import sha256_bytes
-
-from fox3d.ids import new_id, stable_hash
+from fox3d.ids import new_id, sha256_bytes, stable_hash
 from fox3d.infra import utcnow
 PROVIDERS = ("H3_MAX", "LTX_2_5", "FUTURE_PROVIDER")
 QA_DECISIONS = (
@@ -209,8 +207,10 @@ class GenerativeRenderGateway:
                 data = self.fixture_adapter.generate(mode=mode.upper(), brief=copy.deepcopy(brief),
                                                      pack=copy.deepcopy(pack))
                 if not isinstance(data, bytes) or not data:
+                    self._fixture_requests[key] = (fingerprint, copy.deepcopy(rejected))
                     return rejected
             except Exception:
+                self._fixture_requests[key] = (fingerprint, copy.deepcopy(rejected))
                 return rejected
             generated = {
                 "inputRenderPackId": pack["renderPackId"],
