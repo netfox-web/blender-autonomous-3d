@@ -40,7 +40,18 @@ def _outbox_summary(pilot: Any, tenant_id: str) -> dict[str, Any]:
     outbox = getattr(pilot, "outbox", None)
     if outbox is None:
         return {"status": "MISSING", "openCount": None, "oldestAgeSeconds": None}
-    rows = outbox.list_open(tenant_id=tenant_id)
+    blocked_evidence = False
+    anomalies = 0
+    if hasattr(outbox, "inspect_tenant_transactions"):
+        inspected = outbox.inspect_tenant_transactions(tenant_id=tenant_id)
+        rows = inspected.get("open") or []
+        blocked_evidence = bool(inspected.get("blockedEvidence"))
+        anomalies = int(inspected.get("anomalyCount") or 0)
+    else:
+        rows = outbox.list_open(tenant_id=tenant_id)
+    open_count = len(rows) + anomalies if blocked_evidence else len(rows)
+    if blocked_evidence and not rows:
+        return {"status": "BLOCKED_EVIDENCE", "openCount": open_count, "oldestAgeSeconds": None}
     now = utcnow()
     ages = []
     for row in rows:
@@ -50,9 +61,9 @@ def _outbox_summary(pilot: Any, tenant_id: str) -> dict[str, Any]:
                 raise ValueError("timezone required")
             ages.append(max(0.0, (now - timestamp.astimezone(timezone.utc)).total_seconds()))
         except (KeyError, ValueError, TypeError, AttributeError, OverflowError):
-            return {"status": "BLOCKED_EVIDENCE", "openCount": len(rows), "oldestAgeSeconds": None}
-    return {"status": "BLOCKED_EVIDENCE" if rows else "REAL", "openCount": len(rows),
-            "oldestAgeSeconds": max(ages) if ages else None}
+            return {"status": "BLOCKED_EVIDENCE", "openCount": open_count, "oldestAgeSeconds": None}
+    status = "BLOCKED_EVIDENCE" if rows or blocked_evidence else "REAL"
+    return {"status": status, "openCount": open_count, "oldestAgeSeconds": max(ages) if ages else None}
 
 
 def pilot_health(pilot: Any, *, tenant_id: str) -> dict[str, Any]:

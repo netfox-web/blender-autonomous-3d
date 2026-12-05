@@ -230,6 +230,25 @@ def test_outbox_tenant_isolation_in_list_open(tmp_path: Path) -> None:
     assert journal.verify("tb")["reason"] == "incomplete-tx"
 
 
+def test_inspect_tenant_transactions_detects_corrupted_status(tmp_path: Path) -> None:
+    outbox = CommitOutbox(tmp_path / "tx")
+    journal = EventJournal(tmp_path / "journal")
+    journal.outbox = outbox
+    tx = outbox.prepare(_make_event(1))
+    path = outbox._path(tx["txId"])
+    rec = read_json(path)
+    rec["status"] = "CORRUPTED"
+    atomic_write_json(path, rec)
+    outbox._tx_cache.pop(path, None)
+
+    assert outbox.list_open(tenant_id="ta") == []
+    inspected = outbox.inspect_tenant_transactions(tenant_id="ta")
+    assert inspected["open"] == []
+    assert inspected["blockedEvidence"] is True
+    assert inspected["anomalyCount"] == 1
+    assert journal.verify("ta")["reason"] == "outbox-corrupt"
+
+
 def test_prepare_scales_without_scanning_open_transactions(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

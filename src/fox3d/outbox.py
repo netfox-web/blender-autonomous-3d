@@ -23,6 +23,29 @@ PREPARED = "PREPARED"
 BUSINESS_COMMITTED = "BUSINESS_COMMITTED"
 ABORTED = "ABORTED"
 COMMITTED = "COMMITTED"
+_OPEN_STATUSES = {PREPARED, BUSINESS_COMMITTED}
+_KNOWN_STATUSES = _OPEN_STATUSES | {ABORTED, COMMITTED}
+
+
+def _tx_record_integrity_ok(rec: dict[str, Any]) -> bool:
+    if not rec or not isinstance(rec.get("txId"), str) or not rec.get("txId"):
+        return False
+    status = rec.get("status")
+    if status not in _KNOWN_STATUSES:
+        return False
+    tx_hash = rec.get("txHash")
+    if not isinstance(tx_hash, str) or not tx_hash:
+        return False
+    payload = {k: rec[k] for k in rec if k != "txHash"}
+    if status == BUSINESS_COMMITTED:
+        # txHash is sealed at PREPARED; business commit adds metadata without rewriting the seal.
+        payload = {
+            k: v
+            for k, v in payload.items()
+            if k not in {"businessCommittedAt", "observedGeneration"}
+        }
+        payload["status"] = PREPARED
+    return stable_hash(payload) == tx_hash
 
 _OUTBOX_GEN_LOCK = threading.Lock()
 _OUTBOX_STATE: dict[Path, tuple[tuple[int, int, int, int], int]] = {}
@@ -447,7 +470,7 @@ class CommitOutbox:
                     self._tx_cache.pop(cached_path, None)
             for path in paths:
                 rec = self._load_tx_file(path)
-                if rec.get("status") in {PREPARED, BUSINESS_COMMITTED}:
+                if rec.get("status") in _OPEN_STATUSES:
                     if tenant_id is None or rec.get("tenantId") == tenant_id:
                         rows.append(rec)
         rows.sort(
@@ -458,6 +481,44 @@ class CommitOutbox:
             )
         )
         return rows
+
+    def inspect_tenant_transactions(self, *, tenant_id: str) -> dict[str, Any]:
+        """Classify on-disk tx files for a tenant; fail-closed on unreadable or unknown state."""
+        open_rows: list[dict[str, Any]] = []
+        anomalies = 0
+        load_failed = False
+        with self._lock:
+            paths = sorted(self.root.glob("*.json"))
+            active = set(paths)
+            for cached_path in list(self._tx_cache):
+                if cached_path not in active:
+                    self._tx_cache.pop(cached_path, None)
+            for path in paths:
+                try:
+                    rec = self._load_tx_file(path)
+                except OSError:
+                    load_failed = True
+                    continue
+                if rec.get("tenantId") != tenant_id:
+                    continue
+                intact = _tx_record_integrity_ok(rec)
+                status = rec.get("status")
+                if status in _OPEN_STATUSES and intact:
+                    open_rows.append(rec)
+                else:
+                    anomalies += 1
+        open_rows.sort(
+            key=lambda r: (
+                r["seq"] if isinstance(r.get("seq"), int) and not isinstance(r.get("seq"), bool) else 0,
+                str(r.get("at") or ""),
+                str(r.get("txId") or ""),
+            )
+        )
+        return {
+            "open": open_rows,
+            "blockedEvidence": load_failed or anomalies > 0,
+            "anomalyCount": anomalies,
+        }
 
     def reconcile(
         self,

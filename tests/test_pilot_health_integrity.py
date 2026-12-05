@@ -56,6 +56,34 @@ def test_tampered_journal_and_bad_timestamp_fail_closed(platform, monkeypatch, t
     assert data['outboxIntegrity'] == {'status': 'BLOCKED_EVIDENCE', 'openCount': 1, 'oldestAgeSeconds': None}
 
 
+def test_corrupted_outbox_tx_status_fails_closed_not_real(platform, monkeypatch, tmp_path):
+    monkeypatch.setattr(observability, 'CHAOS_EVIDENCE', tmp_path / 'missing')
+    tx = platform.pilot.outbox.prepare({'tenantId': 'alpha'})
+    path = platform.pilot.outbox._path(tx['txId'])
+    rec = json.loads(path.read_text(encoding='utf-8'))
+    rec['status'] = 'CORRUPTED'
+    path.write_text(json.dumps(rec), encoding='utf-8')
+    assert platform.pilot.outbox.list_open(tenant_id='alpha') == []
+    client = TestClient(create_app(platform))
+    data = client.get('/api/pilot/health', headers={'X-Tenant-Id': 'alpha'}).json()
+    assert data['outboxIntegrity'] == {'status': 'BLOCKED_EVIDENCE', 'openCount': 1, 'oldestAgeSeconds': None}
+    assert data['journalIntegrity']['status'] == 'BLOCKED_EVIDENCE'
+    assert data['journalIntegrity']['reason'] == 'outbox-corrupt'
+    assert client.get('/api/pilot/health', headers={'X-Tenant-Id': 'beta'}).json()['outboxIntegrity']['status'] == 'REAL'
+
+
+def test_tampered_outbox_tx_hash_fails_closed(platform, monkeypatch, tmp_path):
+    monkeypatch.setattr(observability, 'CHAOS_EVIDENCE', tmp_path / 'missing')
+    tx = platform.pilot.outbox.prepare({'tenantId': 'gamma'})
+    path = platform.pilot.outbox._path(tx['txId'])
+    rec = json.loads(path.read_text(encoding='utf-8'))
+    rec['event'] = {**rec['event'], 'tampered': True}
+    path.write_text(json.dumps(rec), encoding='utf-8')
+    client = TestClient(create_app(platform))
+    data = client.get('/api/pilot/health', headers={'X-Tenant-Id': 'gamma'}).json()
+    assert data['outboxIntegrity'] == {'status': 'BLOCKED_EVIDENCE', 'openCount': 1, 'oldestAgeSeconds': None}
+
+
 def test_chaos_failed_or_malformed_evidence_is_not_success(platform, monkeypatch, tmp_path):
     path = tmp_path / 'evidence.json'
     monkeypatch.setattr(observability, 'CHAOS_EVIDENCE', path)
