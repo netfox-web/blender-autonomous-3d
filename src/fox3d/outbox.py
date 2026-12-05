@@ -535,12 +535,13 @@ class CommitOutbox:
                     if rec:
                         anomalies += 1
                     continue
+                if len(tenants) == 1 and intact:
+                    self._remember_tx_tenant(path, rec)
                 if tenant_id not in tenants:
                     continue
                 if len(tenants) != 1 or not intact:
                     anomalies += 1
                     continue
-                self._remember_tx_tenant(path, rec)
                 status = rec.get("status")
                 if isinstance(status, str) and status in _OPEN_STATUSES:
                     open_rows.append(rec)
