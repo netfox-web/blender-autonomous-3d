@@ -668,3 +668,15 @@ def test_qa_rejects_missing_and_duplicate_views(plat):
         qa = qa_commerce_pack(altered, {}, upstream, plat, product_truth_authority=result["productTruthAuthority"])
         assert qa["ok"] is False
         assert any(mode in failure for failure in qa["failures"])
+
+
+def test_lifestyle_brief_drives_video_fixture_and_qa():
+    from fox3d.generative_gateway import FixtureCandidateAdapter, GenerativeRenderGateway
+    pack = {"tenantId": "tenant", "productId": "sku", "renderPackId": "rp", "engineeringHash": "eng"}
+    brief = canonical_lifestyle_briefs(pack)["STUDENT_RENTAL"]
+    result = GenerativeRenderGateway(None, fixture_adapter=FixtureCandidateAdapter()).generate_lifestyle_candidate(
+        tenant_id="tenant", request_id="video", mode="VIDEO", brief=brief, pack=pack)
+    assert result["routing"]["mode"] == "VIDEO"
+    assert result["inputRenderPackId"] == "rp" and result["engineeringHash"] == "eng"
+    assert result["qa"]["decision"] == "APPROVED_FOR_ASSET_REVIEW"
+    assert result["liveProviderReady"] is False

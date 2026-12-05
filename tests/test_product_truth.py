@@ -1092,3 +1092,17 @@ def test_instruction_commit_lineage_and_format():
 
 
 
+
+
+def test_fixture_candidate_changes_with_product_truth_engineering_hash():
+    from fox3d.content_factory import canonical_lifestyle_briefs
+    from fox3d.generative_gateway import FixtureCandidateAdapter, GenerativeRenderGateway
+    gateway = GenerativeRenderGateway(None, fixture_adapter=FixtureCandidateAdapter())
+    source = {"tenantId": "tenant", "productId": "sku", "renderPackId": "pack", "engineeringHash": "one"}
+    def generate(pack, request_id):
+        return gateway.generate_lifestyle_candidate(tenant_id="tenant", request_id=request_id, mode="IMAGE",
+            brief=canonical_lifestyle_briefs(pack)["CHILD_ROOM"], pack=pack)
+    first = generate(source, "1")
+    second = generate({**source, "engineeringHash": "two"}, "2")
+    assert first["outputArtifacts"][0]["sha256"] != second["outputArtifacts"][0]["sha256"]
+    assert validate_generative_result(first, pack={**source, "engineeringHash": "two"})

@@ -2,7 +2,13 @@
 
 from __future__ import annotations
 
+import base64
+import copy
+import json
+import threading
 from typing import Any
+
+from fox3d.ids import sha256_bytes
 
 from fox3d.ids import new_id, stable_hash
 from fox3d.infra import utcnow
@@ -90,7 +96,8 @@ def qa_product_consistency(*, pack: dict[str, Any], generated: dict[str, Any] | 
             "humanReviewRequired": True,
         }
     gen_pack = generated.get("inputRenderPackId")
-    if gen_pack != pack.get("renderPackId"):
+    if (gen_pack != pack.get("renderPackId")
+            or ("engineeringHash" in generated and generated["engineeringHash"] != pack.get("engineeringHash"))):
         return {
             "decision": "REJECT_PRODUCT_DRIFT",
             "categories": categories,
@@ -149,9 +156,77 @@ def qa_product_consistency(*, pack: dict[str, Any], generated: dict[str, Any] | 
     }
 
 
+class FixtureCandidateAdapter:
+    """Offline deterministic candidate payload, not a rendered image or video."""
+
+    def generate(self, *, mode: str, brief: dict[str, Any], pack: dict[str, Any]) -> bytes:
+        payload = {"mode": mode, "brief": brief, "renderPackId": pack["renderPackId"],
+                   "engineeringHash": pack["engineeringHash"]}
+        return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True).encode()
+
+
 class GenerativeRenderGateway:
-    def __init__(self, platform: Any) -> None:
+    def __init__(self, platform: Any, *, fixture_adapter: Any = None) -> None:
         self.platform = platform
+        self.fixture_adapter = fixture_adapter
+        self._fixture_lock = threading.Lock()
+        self._fixture_requests: dict[tuple[str, str], tuple[str, dict[str, Any]]] = {}
+
+    def generate_lifestyle_candidate(
+        self, *, tenant_id: str, request_id: str, mode: str,
+        brief: dict[str, Any], pack: dict[str, Any],
+    ) -> dict[str, Any]:
+        """Generate one tenant-bound fixture per request ID within this gateway instance."""
+        from fox3d.content_factory import canonical_lifestyle_briefs
+
+        rejected = {"status": "REJECT", "liveProviderReady": False,
+                    "qa": {"decision": "REJECT_MISSING_EVIDENCE"}}
+        if (not isinstance(tenant_id, str) or not tenant_id.strip()
+                or not isinstance(request_id, str) or not request_id.strip()
+                or not isinstance(mode, str) or mode.upper() not in {"IMAGE", "VIDEO"}
+                or not isinstance(pack, dict) or not isinstance(brief, dict)
+                or not isinstance(pack.get("renderPackId"), str) or not pack["renderPackId"]
+                or not isinstance(pack.get("engineeringHash"), str) or not pack["engineeringHash"]
+                or pack.get("tenantId") != tenant_id or brief.get("tenantId") != tenant_id
+                or self.fixture_adapter is None):
+            return rejected
+        try:
+            canonical = canonical_lifestyle_briefs(pack)
+            preset = brief.get("preset")
+            if not isinstance(preset, str) or canonical.get(preset) != brief:
+                return rejected
+            fingerprint = stable_hash({"mode": mode.upper(), "brief": brief, "pack": pack})
+        except (TypeError, ValueError, AttributeError):
+            return rejected
+        key = (tenant_id, request_id)
+        # The lock covers generation, so concurrent retries cannot duplicate work.
+        with self._fixture_lock:
+            previous = self._fixture_requests.get(key)
+            if previous:
+                return copy.deepcopy(previous[1]) if previous[0] == fingerprint else rejected
+            routing = route_generative_request({"mode": mode})
+            try:
+                data = self.fixture_adapter.generate(mode=mode.upper(), brief=copy.deepcopy(brief),
+                                                     pack=copy.deepcopy(pack))
+                if not isinstance(data, bytes) or not data:
+                    return rejected
+            except Exception:
+                return rejected
+            generated = {
+                "inputRenderPackId": pack["renderPackId"],
+                "engineeringHash": pack["engineeringHash"],
+                **{field: pack.get(field) for field in ("artworkHash", "placementHash", "cameraRecipeHash")},
+                "usedMock": True, "liveProviderReady": False,
+                "liveH3MaxProviderReady": False, "liveLtx25ProviderReady": False,
+            }
+            failures = validate_generative_result(generated, pack=pack)
+            qa = qa_product_consistency(pack=pack, generated=generated)
+            result = {**generated, "status": "FIXTURE", "routing": routing, "qa": qa,
+                      "acceptanceFailures": failures,
+                      "outputArtifacts": [{"encoding": "base64", "content": base64.b64encode(data).decode("ascii"),
+                                           "sha256": sha256_bytes(data), "mediaType": "application/x-fox3d-fixture"}]}
+            self._fixture_requests[key] = (fingerprint, copy.deepcopy(result))
+            return result
 
     def submit(self, request: dict[str, Any], *, pack: dict[str, Any]) -> dict[str, Any]:
         routing = route_generative_request(request)
