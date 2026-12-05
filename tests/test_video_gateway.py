@@ -389,6 +389,78 @@ def test_current_reject_with_candidate_assets_still_cannot_load(bundle):
         record(journal, bundle, forged, key="after-current")
 
 
+def test_real_explode_claim_is_reject_and_stays_out_of_final(bundle):
+    forged = candidate(bundle)
+    forged["assemblyExplodeReal"] = True
+    forged["doorOpenReal"] = True
+    decision = qa_candidate(bundle["m"], forged)
+    assert decision["decision"] == "REJECT"
+    assert decision["visionQaReady"] is False
+    assert decision["errors"] == ["unverified_provider_or_vision_promotion"]
+    before = _dam_kinds(bundle)
+    journal = store(bundle)
+    saved = record(journal, bundle, forged, key="explode-real")
+    assert saved["assets"] == []
+    assert saved["qa"]["decision"] == "REJECT"
+    assert saved["publishState"] == "QA_REJECTED"
+    assert saved["finalCommerceVideo"] is False
+    assert saved["liveProviderReady"] is False
+    meta = saved["qaAsset"]["metadata"]
+    assert meta["excludedFromFinal"] is True
+    assert meta["finalCommerceVideo"] is False
+    assert meta["blockedReason"] == "unverified_provider_or_vision_promotion"
+    again = record(journal, bundle, forged, key="explode-real")
+    assert again["qaAsset"]["asset_id"] == saved["qaAsset"]["asset_id"]
+    assert again["attemptNumber"] == 1
+    after = _dam_kinds(bundle)
+    assert after.count("video_provider_candidate") == before.count("video_provider_candidate")
+    assert after.count("video_qa_rejected") == before.count("video_qa_rejected") + 1
+    with pytest.raises(ValueError, match="rejected_candidate_cannot_publish"):
+        journal.publish(bundle["m"], "explode-real", final=False)
+    with pytest.raises(ValueError, match="rejected_candidate_cannot_publish"):
+        journal.publish(bundle["m"], "explode-real", final=True)
+    changed = candidate(bundle)
+    changed["claim"] = "REAL"
+    claimed = record(journal, bundle, changed, key="explode-claim")
+    assert claimed["qa"]["decision"] == "REJECT"
+    assert claimed["assets"] == []
+    assert _dam_kinds(bundle).count("video_provider_candidate") == before.count("video_provider_candidate")
+
+
+def test_same_attempt_twice_at_once_records_once(bundle):
+    import threading
+
+    journal = store(bundle)
+    body = candidate(bundle)
+    before = _dam_kinds(bundle)
+    errors = []
+    found = []
+
+    def run():
+        try:
+            found.append(record(journal, bundle, body, key="once-together"))
+        except Exception as exc:
+            errors.append(exc)
+
+    threads = [threading.Thread(target=run) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join()
+    assert errors == []
+    assert len(found) == 2
+    assert found[0]["qaAsset"]["asset_id"] == found[1]["qaAsset"]["asset_id"]
+    assert found[0]["attemptNumber"] == 1
+    assert found[0]["finalCommerceVideo"] is False
+    assert found[0]["qa"]["decision"] == "PASS"
+    frames = len(bundle["m"]["frames"])
+    kinds = _dam_kinds(bundle)
+    assert kinds.count("video_provider_candidate") == before.count("video_provider_candidate") + frames * 3
+    assert kinds.count("video_qa_accepted") == before.count("video_qa_accepted") + 1
+    with pytest.raises(ValueError, match="BLOCKED_LIVE"):
+        journal.publish(bundle["m"], "once-together", final=True)
+
+
 def test_legacy_reject_byte_tamper_still_blocks_retry(bundle):
     forged = _severe_reject(bundle)
     journal = _write_legacy_reject(bundle, forged, key="legacy-tamper", with_assets=True)
