@@ -193,6 +193,8 @@ def test_lifestyle_briefs_are_product_truth_bound():
 
 
 def test_end_to_end_product_content_scenario(plat: Platform):
+    from fox3d.generative_gateway import FixtureCandidateAdapter
+    plat.generative.fixture_adapter = FixtureCandidateAdapter()
     res = run_product_content_scenario(plat, tenant_id="pt-a", evidence_code_commit="0fcf31be065c1342d98e10ca48af536014177870")
     assert res["ok"] is True
     assert res["productContentFactoryLogicReady"] is True
@@ -203,6 +205,10 @@ def test_end_to_end_product_content_scenario(plat: Platform):
     pack = res["contentPack"]
     assert set(pack["views"].keys()) == set(REQUIRED_COMMERCE_VIEW_ROLES)
     assert set(pack["lifestyleBriefs"].keys()) == set(LIFESTYLE_PRESETS)
+    for brief in pack["lifestyleBriefs"].values():
+        assert brief["fixtureCandidate"]["status"] == "FIXTURE"
+        assert brief["fixtureCandidate"]["qa"]["decision"] == "APPROVED_FOR_ASSET_REVIEW"
+        assert brief["fixtureCandidate"]["liveProviderReady"] is False
     assert pack["qa"]["ok"] is True
     assert pack["qa"]["decision"] == "APPROVED_FOR_ASSET_REVIEW"
 
@@ -668,3 +674,15 @@ def test_qa_rejects_missing_and_duplicate_views(plat):
         qa = qa_commerce_pack(altered, {}, upstream, plat, product_truth_authority=result["productTruthAuthority"])
         assert qa["ok"] is False
         assert any(mode in failure for failure in qa["failures"])
+
+
+def test_lifestyle_brief_drives_video_fixture_and_qa():
+    from fox3d.generative_gateway import FixtureCandidateAdapter, GenerativeRenderGateway
+    pack = {"tenantId": "tenant", "productId": "sku", "renderPackId": "rp", "engineeringHash": "eng"}
+    brief = canonical_lifestyle_briefs(pack)["STUDENT_RENTAL"]
+    result = GenerativeRenderGateway(None, fixture_adapter=FixtureCandidateAdapter()).generate_lifestyle_candidate(
+        tenant_id="tenant", request_id="video", mode="VIDEO", brief=brief, pack=pack)
+    assert result["routing"]["mode"] == "VIDEO"
+    assert result["inputRenderPackId"] == "rp" and result["engineeringHash"] == "eng"
+    assert result["qa"]["decision"] == "APPROVED_FOR_ASSET_REVIEW"
+    assert result["liveProviderReady"] is False

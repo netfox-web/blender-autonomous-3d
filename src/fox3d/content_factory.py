@@ -1448,7 +1448,15 @@ def build_commerce_asset_pack(
             },
             pack=product_truth_pack,
         )
+        fixture_result = None
+        if plat.generative.fixture_adapter is not None:
+            fixture_result = plat.generative.generate_lifestyle_candidate(
+                tenant_id=tenant_id,
+                request_id=stable_hash({"pack": product_truth_pack.get("renderPackId"), "brief": brief_data}),
+                mode="IMAGE", brief=brief_data, pack=product_truth_pack,
+            )
         generative_brief_results[brief_name] = {
+            "fixtureCandidate": fixture_result,
             "brief": brief_data,
             "routing": gen_res.get("routing"),
             "status": "BLOCKED",
