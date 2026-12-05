@@ -9,7 +9,7 @@ from pathlib import Path
 from fox3d.artwork import decode_png_rgb, placement_payload, png_size
 from fox3d.ids import new_id, sha256_bytes, stable_hash
 from fox3d.product_truth import derive_canonical_expected_identity, validate_product_truth_render_pack, validate_frozen_authority_semantics
-from fox3d.video_recipe import ROLES, expected_objects, make_recipe, validate_recipe, frame_plan, close_numbers, articulation_gate, articulation_matches, integer,finite, scene_context_objects, fixture_worker_metadata, validate_fixture_authority, require_fixture_closed_geometry, door_world_matrix, handle_world_matrix
+from fox3d.video_recipe import ROLES, expected_objects, make_recipe, validate_recipe, frame_plan, close_numbers, articulation_gate, articulation_matches, integer,finite, scene_context_objects, fixture_worker_metadata, validate_fixture_authority, require_fixture_closed_geometry, door_world_matrix, handle_world_matrix, validate_assembly_authority, require_assembly_closed_geometry, assembly_world_matrix, attachment_world_matrix
 
 
 def write_json(path, value):
@@ -62,13 +62,22 @@ def freeze_authority(plat, source, *, sku, product_version, instruction_sha, cod
     payload = plat.artwork.blender_job_payload(tenant_id=tenant, engineering=engineering, placement_ids=[canonical["placementId"]])
     articulation = None
     if fixture_authority is not None:
-        if kind != "DOOR_OPEN_8S":
+        if kind == "DOOR_OPEN_8S":
+            verified = validate_fixture_authority(fixture_authority)
+            validate_fixture_authority({"articulationAuthority": verified, "identity": identity, "doorOpenReal": False,
+                                        "assemblyExplodeReal": False, "liveProviderReady": False,
+                                        "authorityKind": "FIXTURE_AUTHORITY"})
+            require_fixture_closed_geometry(verified, engineering)
+            articulation = verified
+        elif kind == "ASSEMBLY_EXPLODE_10S":
+            verified = validate_assembly_authority(fixture_authority)
+            validate_assembly_authority({"assemblyAuthority": verified, "identity": identity, "doorOpenReal": False,
+                                         "assemblyExplodeReal": False, "liveProviderReady": False,
+                                         "authorityKind": "FIXTURE_AUTHORITY"})
+            require_assembly_closed_geometry(verified, engineering)
+            articulation = verified
+        else:
             raise ValueError("BLOCKED_ARTICULATION_AUTHORITY")
-        verified = validate_fixture_authority(fixture_authority)
-        validate_fixture_authority({"articulationAuthority": verified, "identity": identity, "doorOpenReal": False,
-                                    "liveProviderReady": False, "authorityKind": "FIXTURE_AUTHORITY"})
-        require_fixture_closed_geometry(verified, engineering)
-        articulation = verified
     authority = {"instructionSha": instruction_sha, "codeSha": code_sha, "generationId": generation_id,
                  "sourceFrozen": frozen, "sourcePack": copy.deepcopy(pack), "sourceArtwork": source_artwork, "identity": identity,
                  "engineering": engineering, "recipe": recipe, "objects": expected_objects(engineering),
@@ -188,6 +197,8 @@ def check_authority(a, seal):
     verified_motion = articulation_gate(a["recipe"], a)
     if a["recipe"]["recipeId"] == "DOOR_OPEN_8S":
         require_fixture_closed_geometry(verified_motion, a.get("engineering"))
+    if a["recipe"]["recipeId"] == "ASSEMBLY_EXPLODE_10S":
+        require_assembly_closed_geometry(verified_motion, a.get("engineering"))
 
 
 def _door_rows(authority):
@@ -218,6 +229,75 @@ def _door_matrix_errors(rows, poses, product_matrix, objects, rest, *, reopen=Fa
             errors.append("door_unmoved")
         if not close_numbers(matrix, expected):
             errors.append("reopen_door" if reopen else "object_matrix")
+    return errors
+
+
+def _assembly_rows(authority):
+    spec = validate_assembly_authority(authority)
+    require_assembly_closed_geometry(spec, authority.get("engineering") if type(authority) is dict else None)
+    rows = {row["objectName"]: row for row in spec["components"]}
+    if any(row["parentComponentId"] != "PRODUCT_ROOT" for row in rows.values()):
+        raise ValueError("BLOCKED_ASSEMBLY_AUTHORITY")
+    return rows
+
+
+def _attachment_names(rows, rest):
+    frozen = rest if type(rest) is dict else {}
+    names = set()
+    for name in rows:
+        prefix = name + "."
+        names.update(item for item in frozen if type(item) is str and item.startswith(prefix))
+    return names
+
+
+def _assembly_matrix_errors(rows, poses, product_matrix, objects, rest, *, reopen=False):
+    """A moved part must sit on the authored translation, not the closed rest pose."""
+    errors = []
+    observed = objects if type(objects) is dict else {}
+    frozen = rest if type(rest) is dict else {}
+    for name, row in rows.items():
+        pose = poses.get(name)
+        got = observed.get(name) if type(observed.get(name)) is dict else {}
+        matrix = got.get("matrix")
+        original = (frozen.get(name) or {}).get("matrix") if type(frozen.get(name)) is dict else None
+        if pose is None or type(pose.get("offset")) is not list:
+            errors.append("assembly_unmoved")
+            continue
+        expected = assembly_world_matrix(product_matrix, row, pose["offset"])
+        closed = assembly_world_matrix(product_matrix, row, [0.0, 0.0, 0.0])
+        moved = not close_numbers(pose["offset"], [0.0, 0.0, 0.0])
+        if moved and (close_numbers(matrix, closed) or close_numbers(matrix, original)):
+            errors.append("assembly_unmoved")
+        if not close_numbers(matrix, expected):
+            errors.append("reopen_assembly" if reopen else "assembly_matrix")
+    return errors
+
+
+def _attachment_matrix_errors(rows, poses, product_matrix, objects, rest, *, reopen=False):
+    """Handles, hinges, and other attachments take the same delta as their parent part."""
+    errors = []
+    observed = objects if type(objects) is dict else {}
+    frozen = rest if type(rest) is dict else {}
+    for name in rows:
+        pose = poses.get(name)
+        offset = pose.get("offset") if type(pose) is dict else None
+        prefix = name + "."
+        for attached, record in frozen.items():
+            if type(attached) is not str or not attached.startswith(prefix):
+                continue
+            got = observed.get(attached) if type(observed.get(attached)) is dict else {}
+            matrix = got.get("matrix")
+            original = record.get("matrix") if type(record) is dict else None
+            if type(offset) is not list or type(original) is not list:
+                errors.append("attachment_unmoved")
+                continue
+            expected = attachment_world_matrix(product_matrix, offset, original)
+            closed = attachment_world_matrix(product_matrix, [0.0, 0.0, 0.0], original)
+            moved = not close_numbers(offset, [0.0, 0.0, 0.0])
+            if moved and close_numbers(matrix, closed):
+                errors.append("attachment_unmoved")
+            if not close_numbers(matrix, expected):
+                errors.append("reopen_attachment" if reopen else "attachment_matrix")
     return errors
 
 
@@ -275,18 +355,25 @@ def validate_observation(a, observation, *, job_id):
         for k in ("objectName", "componentId", "artworkHash", "placementHash", "finalUvHash", "artworkSha256"):
             if applied[0].get(k) != a["identity"][k]: errors.append("applied_"+k)
     door_rows = None
-    if r["recipeId"] == "DOOR_OPEN_8S":
+    assembly_rows = None
+    if r["recipeId"] in ("DOOR_OPEN_8S", "ASSEMBLY_EXPLODE_10S"):
         meta = fixture_worker_metadata()
         for key, expected in meta.items():
             if observation.get(key) != expected:
                 errors.append("fixture_authority_metadata")
+    if r["recipeId"] == "DOOR_OPEN_8S":
         door_rows = _door_rows(a)
+    elif r["recipeId"] == "ASSEMBLY_EXPLODE_10S":
+        assembly_rows = _assembly_rows(a)
     handle_names = set()
+    attachment_names = set()
+    frozen = a.get("objects") if type(a.get("objects")) is dict else {}
     if door_rows is not None:
-        frozen = a.get("objects") if type(a.get("objects")) is dict else {}
         handle_names = {name + ".HANDLE" for name in door_rows if name + ".HANDLE" in frozen}
+    if assembly_rows is not None:
+        attachment_names = _attachment_names(assembly_rows, frozen)
     for i, frame in enumerate(frames):
-        p = frame_plan(r, i, a if door_rows is not None else None)
+        p = frame_plan(r, i, a if door_rows is not None or assembly_rows is not None else None)
         if type(frame.get("index")) is not int or frame["index"] != i: errors.append("frame_order")
         if not close_numbers(frame.get("timestamp"), p["timestamp"], 1e-9): errors.append("timestamp")
         for key in ("cameraMatrix", "intrinsics", "productMatrix"):
@@ -306,8 +393,9 @@ def validate_observation(a, observation, *, job_id):
         if objects.keys() != a["objects"].keys(): errors.append("object_topology")
         for name, expected in a["objects"].items():
             obj = objects.get(name, {})
-            # Door and handle matrices come from the authority pose, not the closed rest pose.
-            moving = door_rows is not None and (name in door_rows or name in handle_names)
+            # Moved parts and their attachments come from the authority pose, not the closed rest.
+            moving = (door_rows is not None and (name in door_rows or name in handle_names)
+                      or assembly_rows is not None and (name in assembly_rows or name in attachment_names))
             compared = ("dimensions",) if moving else ("matrix", "dimensions")
             for key in compared:
                 if not close_numbers(obj.get(key), expected[key]): errors.append("object_"+key)
@@ -317,6 +405,10 @@ def validate_observation(a, observation, *, job_id):
             poses = {pose["objectName"]: pose for pose in p["articulation"]}
             errors.extend(_door_matrix_errors(door_rows, poses, p["productMatrix"], objects, a["objects"]))
             errors.extend(_handle_matrix_errors(door_rows, poses, p["productMatrix"], objects, a["objects"]))
+        if assembly_rows is not None:
+            poses = {pose["objectName"]: pose for pose in p["articulation"]}
+            errors.extend(_assembly_matrix_errors(assembly_rows, poses, p["productMatrix"], objects, a["objects"]))
+            errors.extend(_attachment_matrix_errors(assembly_rows, poses, p["productMatrix"], objects, a["objects"]))
     reopened = observation.get("reopened", [])
     want = sorted({0, r["frameCount"]//2, r["frameCount"]-1})
     if [v.get("index") for v in reopened] != want: errors.append("reopen_frames")
@@ -330,6 +422,11 @@ def validate_observation(a, observation, *, job_id):
                 poses = {pose["objectName"]: pose for pose in plan["articulation"]}
                 errors.extend(_door_matrix_errors(door_rows, poses, plan["productMatrix"], item.get("objects"), a["objects"], reopen=True))
                 errors.extend(_handle_matrix_errors(door_rows, poses, plan["productMatrix"], item.get("objects"), a["objects"], reopen=True))
+            if assembly_rows is not None:
+                plan = frame_plan(r, item["index"], a)
+                poses = {pose["objectName"]: pose for pose in plan["articulation"]}
+                errors.extend(_assembly_matrix_errors(assembly_rows, poses, plan["productMatrix"], item.get("objects"), a["objects"], reopen=True))
+                errors.extend(_attachment_matrix_errors(assembly_rows, poses, plan["productMatrix"], item.get("objects"), a["objects"], reopen=True))
     return sorted(set(errors))
 
 
@@ -397,7 +494,9 @@ def validate_manifest(manifest, *, authority, authority_seal, receipt, receipt_s
         if stable_hash(manifest) != stable_hash(expected): raise ValueError("manifest_receipt_or_identity")
         for flag in ("doorOpenReal","visionQaReady","liveProviderReady","globalProductionReady"):
             if manifest.get(flag) is not False:raise ValueError("unsupported_readiness_promotion")
-        if authority["recipe"]["recipeId"] == "DOOR_OPEN_8S":
+        if manifest.get("assemblyExplodeReal") is True:
+            raise ValueError("unsupported_readiness_promotion")
+        if authority["recipe"]["recipeId"] in ("DOOR_OPEN_8S", "ASSEMBLY_EXPLODE_10S"):
             for key, expected in fixture_worker_metadata().items():
                 if manifest.get(key) != expected:
                     raise ValueError("fixture_authority_metadata")
@@ -472,7 +571,7 @@ def execute_sequence(plat, authority, directory):
     body={"frames":frames,"blenderJobId":job_id,"blenderVersion":obs["blenderVersion"],"device":obs["device"],
           "usedMock":obs["usedMock"],"videoGroundTruthReady":ready,"heroOrbitReal":ready and a["recipe"]["recipeId"]=="HERO_ORBIT_8S",
           "doorOpenReal":False,"visionQaReady":False,"liveProviderReady":False,"globalProductionReady":False}
-    if a["recipe"]["recipeId"] == "DOOR_OPEN_8S":
+    if a["recipe"]["recipeId"] in ("DOOR_OPEN_8S", "ASSEMBLY_EXPLODE_10S"):
         body.update(fixture_worker_metadata())
     receipt={"authorityHash":seal,"jobId":job_id,"observation":obs,"supportArtifacts":supports,"manifestBody":body}
     receipt_seal=stable_hash(receipt)
