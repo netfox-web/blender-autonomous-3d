@@ -468,7 +468,14 @@
       });
       applySection('health', res[4], function (d) {
         var j = d.journalIntegrity || {};
-        cards('health', [['待人工處理', d.queuedManualOperations], ['進行中的站點租約', d.activeStationLeases], ['逾時租約', d.expiredStationLeases], ['預留短缺', d.reservationShortageCount], ['放行被拒（過期）', d.staleReleaseRejects], ['品檢 通過／不合格／重工', [d.qcPass, d.qcFail, d.qcRework].map(function (x) { return x == null ? '—' : x; }).join(' / ')], ['包裝異常', d.packingExceptions], ['作業日誌完整性', (j.ok ? '正常' : '異常') + (j.status ? '（' + j.status + '）' : '')]], d);
+        cards('health', [['待人工處理', d.queuedManualOperations], ['進行中的站點租約', d.activeStationLeases], ['逾時租約', d.expiredStationLeases], ['預留短缺', d.reservationShortageCount], ['放行被拒（過期）', d.staleReleaseRejects], ['品檢 通過／不合格／重工', [d.qcPass, d.qcFail, d.qcRework].map(function (x) { return x == null ? '—' : x; }).join(' / ')], ['包裝異常', d.packingExceptions], ['作業日誌完整性', (j.ok === true && j.status === 'REAL' ? '正常' : '異常') + (j.status ? '（' + j.status + '）' : '')]], d);
+      });
+      applySection('integrity', res[4], function (d) {
+        var j = d.journalIntegrity || {}, o = d.outboxIntegrity || {}, c = d.isolatedChaosProbe || {};
+        var journalStatus = j.ok === true && j.status === 'REAL' ? 'REAL' : (tokenBad(j.status) ? j.status : 'BLOCKED');
+        cards('integrity', [['日誌驗證', journalStatus], ['出站狀態', o.status || 'BLOCKED'],
+          ['滯留筆數', o.openCount], ['最舊交易秒數', o.oldestAgeSeconds == null ? '—' : Math.floor(o.oldestAgeSeconds)],
+          ['隔離混沌探針（歷史測試）', c.status || 'UNAVAILABLE']], {journal: j, outbox: o, chaos: c});
       });
       if (res[5]) {
         if (selected && selected.workOrderId === targetOrderId && cSeq === cartonLoadSeq) {
