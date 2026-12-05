@@ -27,11 +27,23 @@ _OPEN_STATUSES = {PREPARED, BUSINESS_COMMITTED}
 _KNOWN_STATUSES = _OPEN_STATUSES | {ABORTED, COMMITTED}
 
 
+def _tx_resolved_tenant_id(rec: dict[str, Any]) -> str | None:
+    tid = rec.get("tenantId")
+    if isinstance(tid, str) and tid:
+        return tid
+    event = rec.get("event")
+    if isinstance(event, dict):
+        nested = event.get("tenant_id") or event.get("tenantId")
+        if isinstance(nested, str) and nested:
+            return nested
+    return None
+
+
 def _tx_record_integrity_ok(rec: dict[str, Any]) -> bool:
     if not rec or not isinstance(rec.get("txId"), str) or not rec.get("txId"):
         return False
     status = rec.get("status")
-    if status not in _KNOWN_STATUSES:
+    if not isinstance(status, str) or status not in _KNOWN_STATUSES:
         return False
     tx_hash = rec.get("txHash")
     if not isinstance(tx_hash, str) or not tx_hash:
@@ -499,11 +511,16 @@ class CommitOutbox:
                 except OSError:
                     load_failed = True
                     continue
-                if rec.get("tenantId") != tenant_id:
+                resolved_tenant = _tx_resolved_tenant_id(rec)
+                if resolved_tenant is None:
+                    if rec:
+                        anomalies += 1
+                    continue
+                if resolved_tenant != tenant_id:
                     continue
                 intact = _tx_record_integrity_ok(rec)
                 status = rec.get("status")
-                if status in _OPEN_STATUSES and intact:
+                if isinstance(status, str) and status in _OPEN_STATUSES and intact:
                     open_rows.append(rec)
                 else:
                     anomalies += 1
