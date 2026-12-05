@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import json
+from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 from fox3d.infra import utcnow
@@ -10,6 +13,57 @@ from fox3d.station import OP_CAPABILITY
 
 def _now() -> str:
     return utcnow().isoformat()
+
+
+# Published by the acceptance runner; GET never runs the probe.
+CHAOS_EVIDENCE = Path(__file__).resolve().parents[2] / "docs" / "PILOT_DEPLOYMENT_ACCEPTANCE.json"
+
+
+def _chaos_reference(tenant_id: str) -> dict[str, Any]:
+    unavailable: dict[str, Any] = {"status": "UNAVAILABLE"}
+    try:
+        evidence = json.loads(CHAOS_EVIDENCE.read_text(encoding="utf-8"))
+        chaos = evidence["chaos"]
+        if (evidence.get("label") != "FIXTURE/CHAOS" or not isinstance(chaos, dict)
+                or not isinstance(chaos.get("tenants"), list) or tenant_id not in chaos["tenants"]):
+            return unavailable
+        flags = ("journalHealthyBeforeTamper", "journalTamperDetected", "tamperDetectionIsolated")
+        if any(not isinstance(chaos.get(k), bool) for k in flags):
+            return unavailable
+        return {"status": "FIXTURE" if all(chaos[k] for k in flags) else "BLOCKED_EVIDENCE",
+                "source": "PILOT_DEPLOYMENT_ACCEPTANCE.json", **{k: chaos[k] for k in flags}}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return unavailable
+
+
+def _outbox_summary(pilot: Any, tenant_id: str) -> dict[str, Any]:
+    outbox = getattr(pilot, "outbox", None)
+    if outbox is None:
+        return {"status": "MISSING", "openCount": None, "oldestAgeSeconds": None}
+    blocked_evidence = False
+    anomalies = 0
+    if hasattr(outbox, "inspect_tenant_transactions"):
+        inspected = outbox.inspect_tenant_transactions(tenant_id=tenant_id)
+        rows = inspected.get("open") or []
+        blocked_evidence = bool(inspected.get("blockedEvidence"))
+        anomalies = int(inspected.get("anomalyCount") or 0)
+    else:
+        rows = outbox.list_open(tenant_id=tenant_id)
+    open_count = len(rows) + anomalies if blocked_evidence else len(rows)
+    if blocked_evidence and not rows:
+        return {"status": "BLOCKED_EVIDENCE", "openCount": open_count, "oldestAgeSeconds": None}
+    now = utcnow()
+    ages = []
+    for row in rows:
+        try:
+            timestamp = datetime.fromisoformat(row["at"].replace("Z", "+00:00"))
+            if timestamp.tzinfo is None:
+                raise ValueError("timezone required")
+            ages.append(max(0.0, (now - timestamp.astimezone(timezone.utc)).total_seconds()))
+        except (KeyError, ValueError, TypeError, AttributeError, OverflowError):
+            return {"status": "BLOCKED_EVIDENCE", "openCount": open_count, "oldestAgeSeconds": None}
+    status = "BLOCKED_EVIDENCE" if rows or blocked_evidence else "REAL"
+    return {"status": status, "openCount": open_count, "oldestAgeSeconds": max(ages) if ages else None}
 
 
 def pilot_health(pilot: Any, *, tenant_id: str) -> dict[str, Any]:
@@ -56,6 +110,8 @@ def pilot_health(pilot: Any, *, tenant_id: str) -> dict[str, Any]:
         "qcRework": rework,
         "packingExceptions": packing,
         "journalIntegrity": integrity,
+        "outboxIntegrity": _outbox_summary(pilot, tenant_id),
+        "isolatedChaosProbe": _chaos_reference(tenant_id),
         "liveCnc": "BLOCKED",
         "liveLaser": "BLOCKED",
         "liveMachineControl": False,

@@ -608,9 +608,23 @@ class EventJournal:
             return {"ok": False, "status": "BLOCKED_EVIDENCE", "reason": "truncated", "label": "BLOCKED_EVIDENCE"}
         if (data.get("headHash") or GENESIS) != prev:
             return {"ok": False, "status": "BLOCKED_EVIDENCE", "reason": "head-mismatch", "label": "BLOCKED_EVIDENCE"}
-        open_tx = []
+        open_tx: list[Any] = []
+        outbox_blocked = False
         if self.outbox is not None:
-            open_tx = self.outbox.list_open(tenant_id=tenant_id)
+            inspect = getattr(self.outbox, "inspect_tenant_transactions", None)
+            if inspect is not None:
+                evidence = inspect(tenant_id=tenant_id)
+                open_tx = evidence.get("open") or []
+                outbox_blocked = bool(evidence.get("blockedEvidence"))
+            else:
+                open_tx = self.outbox.list_open(tenant_id=tenant_id)
+        if outbox_blocked:
+            return {
+                "ok": False,
+                "status": "BLOCKED_EVIDENCE",
+                "reason": "outbox-corrupt",
+                "label": "BLOCKED_EVIDENCE",
+            }
         if open_tx:
             return {
                 "ok": False,
