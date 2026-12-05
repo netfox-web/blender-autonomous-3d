@@ -142,3 +142,19 @@ def test_chaos_failed_or_malformed_evidence_is_not_success(platform, monkeypatch
     assert client.get('/api/pilot/health', headers=headers).json()['isolatedChaosProbe']['status'] == 'BLOCKED_EVIDENCE'
     path.write_text('{broken')
     assert client.get('/api/pilot/health', headers=headers).json()['isolatedChaosProbe'] == {'status': 'UNAVAILABLE'}
+
+
+def test_conflicting_outbox_tenant_blocks_owner_health(platform, monkeypatch, tmp_path):
+    monkeypatch.setattr(observability, 'CHAOS_EVIDENCE', tmp_path / 'missing')
+    box = platform.pilot.outbox
+    tx = box.prepare({'tenantId': 'alpha'})
+    path = box._path(tx['txId'])
+    rec = json.loads(path.read_text(encoding='utf-8'))
+    rec['tenantId'] = 'beta'
+    path.write_text(json.dumps(rec), encoding='utf-8')
+    client = TestClient(create_app(platform))
+    for tenant in ('alpha', 'beta'):
+        data = client.get('/api/pilot/health', headers={'X-Tenant-Id': tenant}).json()
+        assert data['outboxIntegrity'] == {'status': 'BLOCKED_EVIDENCE', 'openCount': 1, 'oldestAgeSeconds': None}
+        assert data['journalIntegrity']['reason'] == 'outbox-corrupt'
+    assert client.get('/api/pilot/health', headers={'X-Tenant-Id': 'other'}).json()['outboxIntegrity']['status'] == 'REAL'
