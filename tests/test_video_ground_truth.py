@@ -7,7 +7,7 @@ import pytest
 from fox3d.ids import stable_hash,sha256_bytes
 from fox3d.platform import Platform
 from fox3d.product_truth import run_phase_841_scenario,write_occupancy_png
-from fox3d.video_recipe import make_recipe,validate_recipe,frame_plan,articulation_gate,fixture_worker_metadata,ROLES,door_world_matrix,handle_world_matrix,close_numbers,validate_fixture_authority
+from fox3d.video_recipe import make_recipe,validate_recipe,frame_plan,articulation_gate,fixture_worker_metadata,ROLES,door_world_matrix,handle_world_matrix,close_numbers,validate_fixture_authority,assembly_world_matrix,attachment_world_matrix
 from fox3d.video_ground_truth import freeze_authority,validate_manifest,validate_observation,reopen_sequence,write_json,check_authority
 from fox3d.video_gateway import H3MaxAdapter,LTX25Adapter,qa_candidate,VideoCandidateStore
 
@@ -821,6 +821,193 @@ def test_door_without_fixture_and_foreign_fixture_stay_blocked(bundle):
         freeze_authority(bundle['plat'],bundle['source'],sku=bundle['a']['identity']['sku'],product_version=1,
                          instruction_sha='a'*40,code_sha='b'*40,generation_id='door-foreign',fps=1,width=32,height=32,
                          allow_mock=True,kind='DOOR_OPEN_8S',fixture_authority=foreign)
+
+
+def _assembly_spec_for(identity, engineering):
+    import hashlib
+    from fox3d.video_recipe import expected_objects, seal_assembly_spec
+    objects=expected_objects(engineering)
+    components=[]
+    door_index=0
+    held=False
+    for part in engineering['components']:
+        name=part.get('partName')
+        if type(name) is not str or name not in objects or '.' in name:
+            continue
+        role=part.get('role')
+        if role=='door':
+            door_index+=1
+            delta=[0.0,-0.12*door_index,0.03*door_index]
+        elif not held:
+            delta=[0.0,0.0,0.0]
+            held=True
+        else:
+            delta=[0.04,-0.05,0.02]
+        components.append({'componentId':part['partId'],'objectName':name,'role':role,'parentComponentId':'PRODUCT_ROOT',
+                           'closedLocalTransform':objects[name]['matrix'],'delta':delta})
+    record={'schema':'ASSEMBLY_EXPLODE_SPEC_V1',
+            'identity':{key:identity[key] for key in ('tenantId','productId','sku','productVersion','engineeringHash')},
+            'authorityRevision':1,
+            'authoritySource':{'kind':'FIXTURE_AUTHORITY','reference':'fixture://assembly-explode',
+                               'sourceHash':hashlib.sha256(b'FAKE_ASSEMBLY_FIXTURE_NOT_A_SECRET').hexdigest()},
+            'components':components}
+    return seal_assembly_spec(record)
+
+
+def _assembly_sequence(bundle,tmp_path):
+    b=bundle
+    spec=_assembly_spec_for(b['a']['identity'], b['a']['engineering'])
+    a=freeze_authority(b['plat'],b['source'],sku=b['a']['identity']['sku'],product_version=b['a']['identity']['productVersion'],
+                       instruction_sha='a'*40,code_sha='b'*40,generation_id='assembly-fixture',fps=1,width=32,height=32,
+                       allow_mock=True,kind='ASSEMBLY_EXPLODE_10S',fixture_authority=spec)
+    check_authority(a,a['authorityHash'])
+    jid='assembly-job'
+    frames=[]
+    rows={row['objectName']:row for row in spec['components']}
+    count=a['recipe']['frameCount']
+    for i in range(count):
+        plan=frame_plan(a['recipe'],i,a);plan.pop('location')
+        objects=copy.deepcopy(a['objects'])
+        for pose in plan['articulation']:
+            row=rows[pose['objectName']]
+            objects[pose['objectName']]['matrix']=assembly_world_matrix(plan['productMatrix'],row,pose['offset'])
+            prefix=pose['objectName']+'.'
+            for attached,rest in a['objects'].items():
+                if type(attached) is str and attached.startswith(prefix):
+                    objects[attached]['matrix']=attachment_world_matrix(plan['productMatrix'],pose['offset'],rest['matrix'])
+        plan.update(objects=objects,identity=copy.deepcopy(a['identity']),blenderJobId=jid)
+        artifacts={}
+        for role,ext in ROLES.items():
+            file=tmp_path/f'explode_{i}_{role}.{ext}'
+            if ext=='exr':file.write_bytes(b'v/1\x01'+role.encode()+b'MOCK_EXR')
+            else:write_occupancy_png(file,width=32,height=32,kind=role,seed='fixture')
+            data=file.read_bytes()
+            obj=b['plat'].dam.put(tenant_id=a['identity']['tenantId'],kind='video_ground_truth',name=file.name,data=data,
+                                  metadata={'jobId':jid,'identity':a['identity'],'frame':i,'role':role,'authorityHash':a['authorityHash']})
+            artifacts[role]={'path':obj.path,'sha256':obj.sha256,'size':len(data),'dam':asdict(obj)}
+        plan['artifacts']=artifacts;frames.append(plan)
+    sample=sorted({0,count//2,count-1})
+    obs={'identity':copy.deepcopy(a['identity']),'authorityHash':a['authorityHash'],'blenderJobId':jid,'frames':copy.deepcopy(frames),
+         'appliedPlacements':[copy.deepcopy(a['identity'])],'usedMock':True,'realBlender':False,
+         'reopened':[{'index':i,'cameraMatrix':copy.deepcopy(frames[i]['cameraMatrix']),'objects':copy.deepcopy(frames[i]['objects'])} for i in sample]}
+    obs.update(fixture_worker_metadata())
+    body={'frames':frames,'blenderJobId':jid,'blenderVersion':'MOCK','device':'MOCK','usedMock':True,
+          'videoGroundTruthReady':False,'heroOrbitReal':False,'visionQaReady':False,'globalProductionReady':False}
+    body.update(fixture_worker_metadata())
+    receipt={'authorityHash':a['authorityHash'],'jobId':jid,'observation':obs,'supportArtifacts':{},'manifestBody':body}
+    rs=stable_hash(receipt)
+    m={'schema':'VIDEO_GROUND_TRUTH_MANIFEST_V1','authorityHash':a['authorityHash'],'instructionSha':a['instructionSha'],'codeSha':a['codeSha'],
+       'generationId':a['generationId'],'identity':a['identity'],'recipe':a['recipe'],'receiptHash':rs,**body}
+    m['manifestHash']=stable_hash(m)
+    directory=tmp_path/'assembly-sequence'
+    for name,value in [('authority.json',a),('receipt.json',receipt),('VIDEO_GROUND_TRUTH_MANIFEST.json',m)]:write_json(directory/name,value)
+    return dict(a=a,receipt=receipt,rs=rs,m=m,directory=directory,spec=spec)
+
+
+def test_fixture_assembly_manifest_keeps_real_and_live_closed(bundle,tmp_path):
+    built=_assembly_sequence(bundle,tmp_path)
+    assert validate_manifest(built['m'],authority=built['a'],authority_seal=built['a']['authorityHash'],receipt=built['receipt'],receipt_seal=built['rs'],dam=bundle['plat'].dam)==[]
+    m=reopen_sequence(built['directory'],authority_seal=built['a']['authorityHash'],receipt_seal=built['rs'])
+    assert m['assemblyExplodeReal'] is False and m['doorOpenReal'] is False and m['authorityKind']=='FIXTURE_AUTHORITY'
+    assert m['liveProviderReady'] is False and m['liveH3MaxProviderReady'] is False and m['liveLtx25ProviderReady'] is False
+    assert m['videoGroundTruthReady'] is False and m['usedMock'] is True
+    assert m['frames'][0]['articulation'][0]['offset']==[0.0,0.0,0.0]
+    door=next(item for item in built['spec']['components'] if item['role']=='door')
+    last=m['frames'][-1]
+    assert close_numbers(next(row['offset'] for row in last['articulation'] if row['objectName']==door['objectName']),door['delta'])
+    opened=assembly_world_matrix(last['productMatrix'],door,door['delta'])
+    assert close_numbers(last['objects'][door['objectName']]['matrix'],opened)
+    assert not close_numbers(opened,built['a']['objects'][door['objectName']]['matrix'])
+    handle=door['objectName']+'.HANDLE'
+    hinge=door['objectName']+'.HINGE'
+    rest_handle=built['a']['objects'][handle]['matrix']
+    rest_hinge=built['a']['objects'][hinge]['matrix']
+    assert close_numbers(last['objects'][handle]['matrix'],attachment_world_matrix(last['productMatrix'],door['delta'],rest_handle))
+    assert close_numbers(last['objects'][hinge]['matrix'],attachment_world_matrix(last['productMatrix'],door['delta'],rest_hinge))
+    assert not close_numbers(last['objects'][handle]['matrix'],rest_handle)
+    held=next(item for item in built['spec']['components'] if item['delta']==[0.0,0.0,0.0])
+    assert last['objects'][held['objectName']]==built['a']['objects'][held['objectName']]
+    for adapter in (H3MaxAdapter(),LTX25Adapter()):
+        request=adapter.request_package(built['directory'],authority_seal=built['a']['authorityHash'],receipt_seal=built['rs'])
+        assert request['liveProviderReady'] is False and request['liveH3MaxProviderReady'] is False and request['liveLtx25ProviderReady'] is False
+        submitted=adapter.submit(request)
+        assert submitted['networkExecuted'] is False and submitted['liveProviderReady'] is False
+        assert submitted['status']=='BLOCKED_PROVIDER_RUNTIME'
+        assert submitted.get('doorOpenReal') is not True and submitted.get('assemblyExplodeReal') is not True
+    forged=copy.deepcopy(built['receipt'])
+    forged['observation']['frames'][3]['articulation'][0]['offset']=[0.2,0.2,0.2]
+    forged['manifestBody']['frames'][3]['articulation'][0]['offset']=[0.2,0.2,0.2]
+    seal=stable_hash(forged)
+    manifest=copy.deepcopy(built['m']);manifest.update(forged['manifestBody']);manifest['receiptHash']=seal
+    manifest['manifestHash']=stable_hash({k:v for k,v in manifest.items() if k!='manifestHash'})
+    errors=validate_manifest(manifest,authority=built['a'],authority_seal=built['a']['authorityHash'],receipt=forged,receipt_seal=seal,dam=bundle['plat'].dam)
+    assert any('articulation' in item for item in errors)
+    promoted_receipt=copy.deepcopy(built['receipt'])
+    promoted_receipt['manifestBody']['assemblyExplodeReal']=True
+    promoted_seal=stable_hash(promoted_receipt)
+    promoted=copy.deepcopy(built['m'])
+    promoted.update(promoted_receipt['manifestBody'])
+    promoted['receiptHash']=promoted_seal
+    promoted['manifestHash']=stable_hash({k:v for k,v in promoted.items() if k!='manifestHash'})
+    promoted_errors=validate_manifest(promoted,authority=built['a'],authority_seal=built['a']['authorityHash'],receipt=promoted_receipt,receipt_seal=promoted_seal,dam=bundle['plat'].dam)
+    assert any('unsupported_readiness_promotion' in item for item in promoted_errors)
+
+
+def test_unmoved_assembly_attachment_fails_validation(bundle,tmp_path):
+    built=_assembly_sequence(bundle,tmp_path)
+    forged=copy.deepcopy(built['receipt'])
+    names=[row['objectName']+suffix for row in built['spec']['components'] if row['role']=='door' for suffix in ('.HANDLE','.HINGE')]
+    rest=built['a']['objects']
+    for frame in forged['observation']['frames']:
+        for name in names:
+            frame['objects'][name]['matrix']=copy.deepcopy(rest[name]['matrix'])
+    for item in forged['observation']['reopened']:
+        for name in names:
+            item['objects'][name]['matrix']=copy.deepcopy(rest[name]['matrix'])
+    errors=validate_observation(built['a'],forged['observation'],job_id='assembly-job')
+    assert 'attachment_unmoved' in errors
+    assert 'attachment_matrix' in errors
+    assert 'reopen_attachment' in errors
+
+
+def test_unmoved_assembly_part_fails_validation(bundle,tmp_path):
+    built=_assembly_sequence(bundle,tmp_path)
+    forged=copy.deepcopy(built['receipt'])
+    rest=built['a']['objects']
+    names=[row['objectName'] for row in built['spec']['components'] if any(abs(item)>0 for item in row['delta'])]
+    for frame in forged['observation']['frames']:
+        for name in names:
+            frame['objects'][name]['matrix']=copy.deepcopy(rest[name]['matrix'])
+    for item in forged['observation']['reopened']:
+        source=forged['observation']['frames'][item['index']]['objects']
+        for name in names:
+            item['objects'][name]['matrix']=copy.deepcopy(source[name]['matrix'])
+    errors=validate_observation(built['a'],forged['observation'],job_id='assembly-job')
+    assert 'assembly_unmoved' in errors
+    assert 'assembly_matrix' in errors
+    assert 'reopen_assembly' in errors
+
+
+def test_assembly_without_fixture_and_foreign_fixture_stay_blocked(bundle):
+    blocked=freeze_authority(bundle['plat'],bundle['source'],sku=bundle['a']['identity']['sku'],product_version=1,
+                             instruction_sha='a'*40,code_sha='b'*40,generation_id='assembly-blocked',fps=1,width=32,height=32,
+                             allow_mock=True,kind='ASSEMBLY_EXPLODE_10S')
+    with pytest.raises(ValueError,match='BLOCKED_ASSEMBLY_AUTHORITY'):
+        check_authority(blocked,blocked['authorityHash'])
+    foreign=_assembly_spec_for({**bundle['a']['identity'],'sku':'OTHER-SKU'}, bundle['a']['engineering'])
+    with pytest.raises(ValueError,match='BLOCKED_ASSEMBLY_AUTHORITY'):
+        freeze_authority(bundle['plat'],bundle['source'],sku=bundle['a']['identity']['sku'],product_version=1,
+                         instruction_sha='a'*40,code_sha='b'*40,generation_id='assembly-foreign',fps=1,width=32,height=32,
+                         allow_mock=True,kind='ASSEMBLY_EXPLODE_10S',fixture_authority=foreign)
+    spec=_assembly_spec_for(bundle['a']['identity'], bundle['a']['engineering'])
+    with pytest.raises(ValueError,match='BLOCKED_ARTICULATION_AUTHORITY'):
+        freeze_authority(bundle['plat'],bundle['source'],sku=bundle['a']['identity']['sku'],product_version=1,
+                         instruction_sha='a'*40,code_sha='b'*40,generation_id='hero-assembly',fps=1,width=32,height=32,
+                         allow_mock=True,kind='HERO_ORBIT_8S',fixture_authority=spec)
+    with pytest.raises(ValueError,match='BLOCKED_ARTICULATION_AUTHORITY'):
+        freeze_authority(bundle['plat'],bundle['source'],sku=bundle['a']['identity']['sku'],product_version=1,
+                         instruction_sha='a'*40,code_sha='b'*40,generation_id='door-assembly',fps=1,width=32,height=32,
+                         allow_mock=True,kind='DOOR_OPEN_8S',fixture_authority=spec)
 
 
 def test_artwork_file_bytes_must_match_sealed_record(bundle):

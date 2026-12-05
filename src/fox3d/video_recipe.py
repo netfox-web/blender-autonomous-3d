@@ -173,18 +173,25 @@ def validate_recipe(recipe, engineering):
         raise ValueError("recipe_semantics_or_hash")
 
 
-def _reject_real_door_claim(value):
+def _reject_real_motion_claim(value, token):
+    """Real door, real explode, measured kind, or a live provider cannot opt in."""
     if type(value) is not dict:
         return
-    if value.get("doorOpenReal") is True or value.get("liveProviderReady") is True:
-        raise ValueError("BLOCKED_ARTICULATION_AUTHORITY")
+    if value.get("doorOpenReal") is True or value.get("assemblyExplodeReal") is True:
+        raise ValueError(token)
+    if value.get("liveProviderReady") is True:
+        raise ValueError(token)
     if value.get("liveH3MaxProviderReady") is True or value.get("liveLtx25ProviderReady") is True:
-        raise ValueError("BLOCKED_ARTICULATION_AUTHORITY")
+        raise ValueError(token)
     if value.get("claim") == "REAL":
-        raise ValueError("BLOCKED_ARTICULATION_AUTHORITY")
+        raise ValueError(token)
     kind = value.get("authorityKind")
     if type(kind) is str and kind != "FIXTURE_AUTHORITY":
-        raise ValueError("BLOCKED_ARTICULATION_AUTHORITY")
+        raise ValueError(token)
+
+
+def _reject_real_door_claim(value):
+    _reject_real_motion_claim(value, "BLOCKED_ARTICULATION_AUTHORITY")
 
 
 def _fixture_record(authority):
@@ -346,14 +353,313 @@ def articulated_local_poses(poses, components, rests):
     return planned
 
 
+ASSEMBLY_SCHEMA = "ASSEMBLY_EXPLODE_SPEC_V1"
+_ASSEMBLY_KEYS = {"schema", "identity", "authorityRevision", "authoritySource", "components"}
+_ASSEMBLY_IDENTITY = {"tenantId", "productId", "sku", "productVersion", "engineeringHash"}
+_ASSEMBLY_ROW = {"componentId", "objectName", "role", "parentComponentId", "closedLocalTransform", "delta"}
+_MAX_DELTA_M = MAX_EXTENT_MM / 1000.0
+
+
+def _assembly_blocked():
+    raise ValueError("BLOCKED_ASSEMBLY_AUTHORITY")
+
+
+def _hex64(value):
+    if type(value) is not str or len(value) != 64:
+        return False
+    try:
+        int(value, 16)
+    except ValueError:
+        return False
+    return True
+
+
+def _assembly_text(value):
+    return type(value) is str and bool(value) and value == value.strip() and len(value) <= 200
+
+
+def _require_rigid(matrix):
+    try:
+        copied = _matrix_copy(matrix)
+    except ValueError:
+        _assembly_blocked()
+        raise
+    if copied[3] != [0.0, 0.0, 0.0, 1.0]:
+        _assembly_blocked()
+    for column in range(3):
+        for row in range(3):
+            dot = sum(copied[k][column] * copied[k][row] for k in range(3))
+            if abs(dot - (1.0 if column == row else 0.0)) > 1e-6:
+                _assembly_blocked()
+    return copied
+
+
+def _canonical_delta(value):
+    if type(value) is not list or len(value) != 3:
+        _assembly_blocked()
+    delta = []
+    for item in value:
+        if type(item) is bool or type(item) not in (int, float) or not math.isfinite(item):
+            _assembly_blocked()
+        if abs(float(item)) > _MAX_DELTA_M:
+            _assembly_blocked()
+        delta.append(0.0 if item == 0 else float(item))
+    return delta
+
+
+def _assembly_identity(identity):
+    if type(identity) is not dict or set(identity) != _ASSEMBLY_IDENTITY:
+        _assembly_blocked()
+    for key in ("tenantId", "productId", "sku"):
+        if not _assembly_text(identity[key]):
+            _assembly_blocked()
+    version = identity["productVersion"]
+    if type(version) is not int or isinstance(version, bool) or version < 1:
+        _assembly_blocked()
+    if not _hex64(identity["engineeringHash"]):
+        _assembly_blocked()
+
+
+def _assembly_normalized(record, *, sealed):
+    keys = set(_ASSEMBLY_KEYS)
+    if sealed:
+        keys.add("authorityHash")
+    if type(record) is not dict or set(record) != keys or record.get("schema") != ASSEMBLY_SCHEMA:
+        _assembly_blocked()
+    _assembly_identity(record.get("identity"))
+    revision = record.get("authorityRevision")
+    if type(revision) is not int or isinstance(revision, bool) or revision < 1:
+        _assembly_blocked()
+    source = record.get("authoritySource")
+    if type(source) is not dict or set(source) != {"kind", "reference", "sourceHash"}:
+        _assembly_blocked()
+    if source.get("kind") != "FIXTURE_AUTHORITY" or not _assembly_text(source.get("reference")):
+        _assembly_blocked()
+    if not _hex64(source.get("sourceHash")):
+        _assembly_blocked()
+    rows = record.get("components")
+    if type(rows) is not list or not rows:
+        _assembly_blocked()
+    seen_ids = set()
+    seen_names = set()
+    normalized_rows = []
+    moved = False
+    for row in rows:
+        if type(row) is not dict or set(row) != _ASSEMBLY_ROW:
+            _assembly_blocked()
+        if row.get("parentComponentId") != "PRODUCT_ROOT":
+            _assembly_blocked()
+        for key in ("componentId", "objectName", "role"):
+            if not _assembly_text(row.get(key)):
+                _assembly_blocked()
+        if "." in row["objectName"]:
+            _assembly_blocked()
+        if row["componentId"] in seen_ids or row["objectName"] in seen_names:
+            _assembly_blocked()
+        seen_ids.add(row["componentId"])
+        seen_names.add(row["objectName"])
+        closed = _require_rigid(row.get("closedLocalTransform"))
+        delta = _canonical_delta(row.get("delta"))
+        moved = moved or any(abs(item) > 1e-12 for item in delta)
+        normalized_rows.append({
+            "componentId": row["componentId"], "objectName": row["objectName"], "role": row["role"],
+            "parentComponentId": "PRODUCT_ROOT",
+            "closedLocalTransform": [[0.0 if item == 0 else float(item) for item in line] for line in closed],
+            "delta": delta,
+        })
+    if not moved:
+        _assembly_blocked()
+    result = {
+        "schema": ASSEMBLY_SCHEMA,
+        "identity": {key: record["identity"][key] for key in ("tenantId", "productId", "sku", "productVersion", "engineeringHash")},
+        "authorityRevision": revision,
+        "authoritySource": {
+            "kind": "FIXTURE_AUTHORITY",
+            "reference": source["reference"],
+            "sourceHash": source["sourceHash"],
+        },
+        "components": sorted(normalized_rows, key=lambda item: item["componentId"]),
+    }
+    return result
+
+
+def seal_assembly_spec(record):
+    """Author one synthetic explode fixture. Revision 1 only; never a measured explode."""
+    normalized = _assembly_normalized(record, sealed=False)
+    if normalized["authorityRevision"] != 1:
+        _assembly_blocked()
+    return {**normalized, "authorityHash": stable_hash(normalized)}
+
+
+def verify_assembly_spec(record):
+    normalized = _assembly_normalized(record, sealed=True)
+    seal = stable_hash(normalized)
+    if not _hex64(record.get("authorityHash")) or record["authorityHash"] != seal:
+        _assembly_blocked()
+    return {**normalized, "authorityHash": seal}
+
+
+def _assembly_record(authority):
+    if type(authority) is not dict:
+        return None
+    if authority.get("schema") == ASSEMBLY_SCHEMA:
+        return authority
+    for key in ("assemblyAuthority", "articulationAuthority"):
+        record = authority.get(key)
+        if type(record) is dict and record.get("schema") == ASSEMBLY_SCHEMA:
+            return record
+    return None
+
+
+def validate_assembly_authority(authority):
+    """Accept one sealed synthetic explode fixture. Real or measured claims fail closed."""
+    if type(authority) is not dict:
+        _assembly_blocked()
+    _reject_real_motion_claim(authority, "BLOCKED_ASSEMBLY_AUTHORITY")
+    record = _assembly_record(authority)
+    if type(record) is not dict:
+        _assembly_blocked()
+    _reject_real_motion_claim(record, "BLOCKED_ASSEMBLY_AUTHORITY")
+    try:
+        verified = verify_assembly_spec(copy.deepcopy(record))
+    except ValueError as exc:
+        raise ValueError("BLOCKED_ASSEMBLY_AUTHORITY") from exc
+    if authority.get("schema") != ASSEMBLY_SCHEMA:
+        ident = authority.get("identity")
+        if type(ident) is not dict:
+            _assembly_blocked()
+        spec = verified["identity"]
+        for key in ("tenantId", "productId", "sku", "productVersion", "engineeringHash"):
+            if ident.get(key) != spec[key]:
+                _assembly_blocked()
+    return verified
+
+
+def require_assembly_closed_geometry(spec, engineering):
+    """Closed explode parts must be the frozen engineering objects, not a shifted pose.
+
+    Attachments such as ``.HANDLE`` and ``.HINGE`` are not authored rows. They follow
+    their parent part's delta at plan time.
+    """
+    if type(spec) is not dict or type(engineering) is not dict:
+        _assembly_blocked()
+    parts = engineering.get("components")
+    if type(parts) is not list:
+        _assembly_blocked()
+    objects = expected_objects(engineering)
+    named = {}
+    for part in parts:
+        if type(part) is not dict:
+            _assembly_blocked()
+        name = part.get("partName")
+        if type(name) is not str or not name or "." in name or name not in objects:
+            continue
+        part_id = part.get("partId")
+        role = part.get("role")
+        if type(part_id) is not str or not part_id or type(role) is not str or not role or name in named:
+            _assembly_blocked()
+        named[name] = (part_id, role)
+    rows = spec.get("components")
+    if type(rows) is not list or len(rows) != len(named) or not named:
+        _assembly_blocked()
+    seen = set()
+    for row in rows:
+        if type(row) is not dict:
+            _assembly_blocked()
+        name = row.get("objectName")
+        if name not in named or name in seen:
+            _assembly_blocked()
+        part_id, role = named[name]
+        if row.get("componentId") != part_id or row.get("role") != role or row.get("parentComponentId") != "PRODUCT_ROOT":
+            _assembly_blocked()
+        rest = objects.get(name)
+        matrix = rest.get("matrix") if type(rest) is dict else None
+        if not close_numbers(row.get("closedLocalTransform"), matrix):
+            _assembly_blocked()
+        seen.add(name)
+    if seen != set(named):
+        _assembly_blocked()
+    return spec
+
+
+def _translated(matrix, offset):
+    copied = _matrix_copy(matrix)
+    if type(offset) is not list or len(offset) != 3:
+        raise ValueError("assembly_object_missing")
+    for index, item in enumerate(offset):
+        if type(item) is bool or type(item) not in (int, float) or not math.isfinite(item):
+            raise ValueError("assembly_object_missing")
+        copied[index][3] += float(item)
+    return copied
+
+
+def assembly_parent_matrix(row, offset):
+    """Parent-local rigid pose: the closed part translated by the authored offset."""
+    return _translated(row["closedLocalTransform"], offset)
+
+
+def assembly_world_matrix(product_matrix, row, offset):
+    return compose_transform(product_matrix, assembly_parent_matrix(row, offset))
+
+
+def attached_assembly_matrix(offset, rest):
+    """Same parent-local translation the part received, applied to a closed attachment."""
+    return _translated(rest, offset)
+
+
+def attachment_world_matrix(product_matrix, offset, rest):
+    return compose_transform(product_matrix, attached_assembly_matrix(offset, rest))
+
+
+def _assembly_poses(recipe, index, spec):
+    u = index / max(1, recipe["frameCount"] - 1)
+    u = u * u * (3 - 2 * u)
+    poses = []
+    for row in sorted(spec["components"], key=lambda item: item["componentId"]):
+        offset = [item * u for item in row["delta"]]
+        poses.append({
+            "componentId": row["componentId"], "objectName": row["objectName"],
+            "parentComponentId": row["parentComponentId"], "delta": list(row["delta"]), "offset": offset,
+            "authorityKind": "FIXTURE_AUTHORITY", "assemblyExplodeReal": False, "doorOpenReal": False,
+        })
+    return poses
+
+
+def assembly_local_poses(poses, components, rests):
+    """Parent-local matrices for each authorized part and the attachments that share its delta."""
+    if type(poses) is not list or type(components) is not dict or type(rests) is not dict:
+        raise ValueError("assembly_object_missing")
+    planned = []
+    for pose in poses:
+        if type(pose) is not dict:
+            raise ValueError("assembly_object_missing")
+        name = pose.get("objectName")
+        row = components.get(name)
+        offset = pose.get("offset")
+        if type(name) is not str or type(row) is not dict or row.get("parentComponentId") != "PRODUCT_ROOT":
+            raise ValueError("assembly_object_missing")
+        planned.append((name, assembly_parent_matrix(row, offset)))
+        prefix = name + "."
+        for attached in sorted(rests):
+            if type(attached) is not str or not attached.startswith(prefix):
+                continue
+            record = rests.get(attached)
+            rest = record.get("matrix") if type(record) is dict else None
+            if type(rest) is not list:
+                raise ValueError("assembly_attachment_missing")
+            planned.append((attached, attached_assembly_matrix(offset, rest)))
+    return planned
+
+
 def articulation_matches(actual, expected):
     if type(actual) is not list or len(actual) != len(expected):
         return False
+    numeric = {"angleDeg", "closedAngleDeg", "openAngleDeg", "pivot", "axis", "delta", "offset"}
     for got, want in zip(actual, expected):
         if type(got) is not dict or set(got) != set(want):
             return False
         for key, value in want.items():
-            if key in ("angleDeg", "closedAngleDeg", "openAngleDeg", "pivot", "axis"):
+            if key in numeric:
                 if not close_numbers(got[key], value):
                     return False
             elif got[key] != value:
@@ -371,26 +677,45 @@ def frame_plan(recipe, index, authority=None):
     lens = recipe["camera"]["focalLengthMm"]; sensor = recipe["camera"]["sensorWidthMm"]
     f = recipe["width"]*lens/sensor
     articulation = []
-    if recipe["recipeId"] == "DOOR_OPEN_8S" and authority is not None:
+    if authority is not None and recipe["recipeId"] == "DOOR_OPEN_8S":
         articulation = _door_poses(recipe, index, validate_fixture_authority(authority))
+    elif authority is not None and recipe["recipeId"] == "ASSEMBLY_EXPLODE_10S":
+        articulation = _assembly_poses(recipe, index, validate_assembly_authority(authority))
     return {"index": index, "timestamp": index/recipe["fps"], "location": location,
             "cameraMatrix": camera_matrix(location, recipe["camera"]["lookAt"]),
             "intrinsics": [[f, 0., recipe["width"]/2], [0., f, recipe["height"]/2], [0., 0., 1.]],
             "productMatrix": identity_matrix(), "articulation": articulation}
 
 
+def worker_rigid_locals(recipe, index, authority, rests):
+    """Parent-local rigid poses the Blender worker keys for this frame."""
+    if type(recipe) is not dict:
+        raise ValueError("door_object_missing")
+    plan = frame_plan(recipe, index, authority)
+    kind = recipe.get("recipeId")
+    if kind == "DOOR_OPEN_8S":
+        spec = validate_fixture_authority(authority)
+        components = {row["objectName"]: row for row in spec["components"]}
+        return articulated_local_poses(plan["articulation"], components, rests)
+    if kind == "ASSEMBLY_EXPLODE_10S":
+        spec = validate_assembly_authority(authority)
+        components = {row["objectName"]: row for row in spec["components"]}
+        return assembly_local_poses(plan["articulation"], components, rests)
+    return []
+
+
 def fixture_worker_metadata():
-    """Worker/manifest marks for a fixture door plan. Never a real or live claim."""
-    return {"doorOpenReal": False, "authorityKind": "FIXTURE_AUTHORITY", "liveProviderReady": False,
-            "liveH3MaxProviderReady": False, "liveLtx25ProviderReady": False}
+    """Worker/manifest marks for a fixture plan. Never a real door, explode, or live claim."""
+    return {"doorOpenReal": False, "assemblyExplodeReal": False, "authorityKind": "FIXTURE_AUTHORITY",
+            "liveProviderReady": False, "liveH3MaxProviderReady": False, "liveLtx25ProviderReady": False}
 
 
 def articulation_gate(recipe, authority):
-    # Assembly motion still has no independent authority. A guessed pivot, axis,
-    # ready flag, or REAL claim cannot opt in. DOOR_OPEN_8S plans only from a
-    # sealed synthetic FIXTURE spec; that plan is not a measured door open.
+    # A guessed pivot, axis, ready flag, or REAL claim cannot opt in.
+    # DOOR_OPEN_8S and ASSEMBLY_EXPLODE_10S plan only from a sealed synthetic
+    # FIXTURE spec. That plan is not a measured door open or a measured explode.
     if recipe["recipeId"] == "ASSEMBLY_EXPLODE_10S":
-        raise ValueError("BLOCKED_ASSEMBLY_AUTHORITY")
+        return validate_assembly_authority(authority)
     if recipe["recipeId"] == "DOOR_OPEN_8S":
         return validate_fixture_authority(authority)
     return None

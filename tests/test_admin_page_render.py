@@ -221,4 +221,5 @@ def test_render_page_shows_video_qa_and_blocked_reason_as_text(client: TestClien
     assert "line.textContent" in js
     assert "cellText(qaDecisionOf(j))" in js
     assert "cellText(blockedReasonOf(j))" in js
+    assert "indexOf('BLOCKED_')" in js
     assert ".innerHTML" not in js

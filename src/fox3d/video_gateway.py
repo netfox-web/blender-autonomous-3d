@@ -126,6 +126,8 @@ def qa_candidate(manifest,candidate):
     try:
         if candidate.get("liveProviderReady") is not False or candidate.get("visionQaReady") is not False or candidate.get("usedMock") is not True:
             raise ValueError("unverified_provider_or_vision_promotion")
+        if candidate.get("doorOpenReal") is True or candidate.get("assemblyExplodeReal") is True or candidate.get("claim") == "REAL":
+            raise ValueError("unverified_provider_or_vision_promotion")
         if candidate.get("manifestHash")!=manifest["manifestHash"] or candidate.get("identity")!=manifest["identity"]:
             raise ValueError("candidate_identity")
         frames=candidate["frames"]
@@ -370,6 +372,10 @@ class VideoCandidateStore:
             if saved is None: raise ValueError('missing_attempt')
         qa=saved["qaAsset"]
         if saved["manifestHash"]!=manifest["manifestHash"] or saved["qa"]["decision"]!="PASS":raise ValueError("rejected_candidate_cannot_publish")
+        if saved.get("finalCommerceVideo") is not False:raise ValueError("rejected_candidate_cannot_publish")
+        body = saved.get("candidate") if type(saved.get("candidate")) is dict else {}
+        if body.get("doorOpenReal") is True or body.get("assemblyExplodeReal") is True or body.get("claim") == "REAL":
+            raise ValueError("rejected_candidate_cannot_publish")
         if (qa.get("metadata") or {}).get("excludedFromFinal") is True:raise ValueError("rejected_candidate_cannot_publish")
         if qa_candidate(manifest,saved["candidate"])["decision"]!="PASS":raise ValueError("candidate_changed_after_qa")
         if final:raise ValueError("BLOCKED_LIVE_PROVIDER_AND_FINAL_REVIEW")
