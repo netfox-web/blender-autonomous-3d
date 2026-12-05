@@ -1177,3 +1177,36 @@ def test_corrupt_read_does_not_replace_trusted_tenant_hint(tmp_path: Path) -> No
     path.write_text("{broken", encoding="utf-8")
     assert box.inspect_tenant_transactions(tenant_id="alpha")["anomalyCount"] == 1
     assert not box.inspect_tenant_transactions(tenant_id="beta")["blockedEvidence"]
+
+
+def test_inspect_remembers_other_tenant_before_unreadable_file(tmp_path: Path) -> None:
+    owner = CommitOutbox(tmp_path / "tx")
+    tx = owner.prepare(_make_event(1, tenant_id="beta"))
+    path = owner._path(tx["txId"])
+    box = CommitOutbox(owner.root)
+
+    assert box.inspect_tenant_transactions(tenant_id="alpha") == {
+        "open": [], "blockedEvidence": False, "anomalyCount": 0
+    }
+    path.write_text("{broken", encoding="utf-8")
+    assert box.inspect_tenant_transactions(tenant_id="alpha") == {
+        "open": [], "blockedEvidence": False, "anomalyCount": 0
+    }
+    assert box.inspect_tenant_transactions(tenant_id="beta") == {
+        "open": [], "blockedEvidence": True, "anomalyCount": 1
+    }
+    assert not box.inspect_tenant_transactions(tenant_id="other")["blockedEvidence"]
+
+
+def test_inspect_does_not_remember_invalid_other_tenant(tmp_path: Path) -> None:
+    owner = CommitOutbox(tmp_path / "tx")
+    tx = owner.prepare(_make_event(1, tenant_id="beta"))
+    path = owner._path(tx["txId"])
+    rec = read_json(path)
+    rec["event"]["payload"] = {"tampered": True}
+    atomic_write_json(path, rec)
+    box = CommitOutbox(owner.root)
+
+    assert not box.inspect_tenant_transactions(tenant_id="alpha")["blockedEvidence"]
+    path.write_text("{broken", encoding="utf-8")
+    assert box.inspect_tenant_transactions(tenant_id="alpha")["blockedEvidence"]
