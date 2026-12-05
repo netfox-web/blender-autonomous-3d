@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import copy
+import json
 import os
 import threading
 import time
@@ -130,6 +131,15 @@ class CommitOutbox:
         self._seq_sig: tuple[int, int, int, int] | None = None
         self._tx_cache: dict[Path, tuple[tuple[int, int, int, int], int, dict[str, Any]]] = {}
         self._read_snapshot: dict[Path, tuple[tuple[int, int, int, int] | None, int]] = {}
+        self._tx_tenant_hint: dict[str, str] = {}
+
+    def _remember_tx_tenant(self, path: Path, rec: dict[str, Any]) -> None:
+        tid = _tx_resolved_tenant_id(rec)
+        if isinstance(tid, str) and tid:
+            self._tx_tenant_hint[path.stem] = tid
+
+    def _forget_tx_tenant(self, path: Path) -> None:
+        self._tx_tenant_hint.pop(path.stem, None)
 
     def _path(self, tx_id: str) -> Path:
         safe = "".join(ch if ch.isalnum() or ch in "-_." else "_" for ch in tx_id)
@@ -308,6 +318,8 @@ class CommitOutbox:
                     raw = read_json(path)
                 except FileNotFoundError:
                     raw = None
+                except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+                    raise OSError(f"unreadable outbox tx file {path}") from exc
                 if not isinstance(raw, dict) or not raw:
                     if _file_sig(path) is None:
                         self._tx_cache.pop(path, None)
@@ -426,6 +438,7 @@ class CommitOutbox:
                 self._arm_inflight(str(rec["txId"]))
                 atomic_write_json(path, rec)
                 self._cache_put(path, rec, bump=True)
+                self._remember_tx_tenant(path, rec)
         return copy.deepcopy(rec)
 
     def mark_business_committed(self, tx_id: str, *, observed_generation: int | None = None) -> dict[str, Any]:
@@ -447,6 +460,7 @@ class CommitOutbox:
             with FileLock(self.root / "outbox.lock"):
                 path = self._path(tx_id)
                 self._tx_cache.pop(path, None)
+                self._forget_tx_tenant(path)
                 _bump_tx_gen(path)
                 path.unlink(missing_ok=True)
         return True
@@ -461,6 +475,7 @@ class CommitOutbox:
                 if rec.get("status") in {BUSINESS_COMMITTED, COMMITTED}:
                     return False
                 self._tx_cache.pop(path, None)
+                self._forget_tx_tenant(path)
                 _bump_tx_gen(path)
                 path.unlink(missing_ok=True)
                 return True
@@ -508,9 +523,14 @@ class CommitOutbox:
             for path in paths:
                 try:
                     rec = self._load_tx_file(path)
-                except OSError:
-                    load_failed = True
+                except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+                    hinted = self._tx_tenant_hint.get(path.stem)
+                    if hinted == tenant_id:
+                        anomalies += 1
+                    elif hinted is None:
+                        load_failed = True
                     continue
+                self._remember_tx_tenant(path, rec)
                 resolved_tenant = _tx_resolved_tenant_id(rec)
                 if resolved_tenant is None:
                     if rec:
