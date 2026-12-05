@@ -590,3 +590,24 @@ def test_batch_submission_response_after_scene_switch_does_not_take_over(
     pending[0].fulfill(json=_history_batch(1))
     page.wait_for_function("() => !document.querySelector('#blender-matrix-btn').disabled")
     assert '已完成' not in page.locator('#blender-batch-status').inner_text()
+
+
+@pytest.mark.parametrize('field,value', [
+    ('aiState', 'BLOCKED_SAFETY'), ('aiState', 'MOCK'),
+    ('fleetStatus', 'BLOCKED_CAPACITY'), ('state', 'MOCK'),
+])
+def test_terminal_failure_states_are_not_success(admin_page: Page, admin_server: dict[str, Any], field: str, value: str) -> None:
+    item = {'itemId': 'item1', 'index': 1, 'state': 'succeeded', 'stage': 'done',
+            'sceneName': '<img src=x onerror="window.injected=1">', 'themeLabel': 'Theme', 'viewLabel': 'View'}
+    item[field] = value
+    batch = {**_history_batch(1), 'items': [item]}
+    admin_page.route('**/api/ecommerce-scenes/batches?**', lambda route: route.fulfill(
+        json={'items': [batch], 'total': 1, 'offset': 0, 'limit': 15, 'skipped': 0}))
+    admin_page.route('**/api/ecommerce-scenes/batches/hist_01', lambda route: route.fulfill(json=batch))
+    open_studio(admin_page, admin_server)
+    admin_page.locator('[data-batch-id="hist_01"] .history-open-btn').click()
+    admin_page.wait_for_function("() => document.querySelector('#blender-gallery .card-stage')")
+    assert '失敗' in admin_page.locator('#blender-batch-status').inner_text()
+    assert admin_page.locator('#blender-gallery .card-stage').evaluate("el => el.classList.contains('is-failed')")
+    assert admin_page.locator('#blender-gallery img[src="x"]').count() == 0
+    assert admin_page.evaluate('window.injected || 0') == 0

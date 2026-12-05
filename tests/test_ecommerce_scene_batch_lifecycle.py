@@ -408,3 +408,41 @@ def test_startup_recovery_skips_foreign_or_incomplete_batches(setup):
     assert not work
     restarted.executor.shutdown()
     restarted.ai_executor.shutdown()
+
+
+def test_fleet_failure_is_terminal_and_tenant_scoped(setup):
+    from fox3d.fleet_image_client import FleetError
+
+    client, store, _ = setup
+    work = []
+    store.executor.submit = lambda fn, *args: (work.append((fn, args)) or Future())  # type: ignore[method-assign]
+    url = '/api/ecommerce-scenes/batches'
+    batch = client.post(url, json={'aiEngine': 'off', 'blenderEngine': 'fleet'}).json()
+    with patch('fox3d.ecommerce_scene_studio.ensure_pbr_texture_assets'), \
+         patch('fox3d.ecommerce_scene_studio.FleetImageClient.from_settings', return_value=object()), \
+         patch('fox3d.ecommerce_scene_studio.blender_fleet_status', return_value={'ready': True}), \
+         patch('fox3d.ecommerce_scene_studio.submit_blender_job', side_effect=FleetError('offline fixture')):
+        fn, args = work[0]
+        fn(*args)
+    path = f"{url}/{batch['batchId']}"
+    result = client.get(path).json()
+    assert result['state'] == 'completed'  # terminal; failed count carries the outcome
+    assert result['failed'] == 1
+    assert result['items'][0]['state'] == 'failed'
+    assert 'offline fixture' in result['items'][0]['error']
+    assert client.get(path, headers={'X-Tenant-Id': 'other'}).status_code == 404
+    assert all(b['batchId'] != batch['batchId'] for b in client.get(url, headers={'X-Tenant-Id': 'other'}).json()['items'])
+
+
+def test_history_filter_includes_ai_failure_only_for_owner(setup):
+    client, store, _ = setup
+    batch = store.start_matrix_batch('owner', {'aiEngine': 'off'})
+    doc = store._live_docs[batch['batchId']]
+    doc.update(state='completed', completed=1, succeeded=1, failed=0)
+    doc['items'][0].update(state='succeeded', aiState='BLOCKED_SAFETY')
+    store._save_batch_progress(store._tenant_batches_dir('owner') / batch['batchId'], doc['items'])
+    url = '/api/ecommerce-scenes/batches?state=failed'
+    own = client.get(url, headers={'X-Tenant-Id': 'owner'}).json()['items']
+    other = client.get(url, headers={'X-Tenant-Id': 'other'}).json()['items']
+    assert [b['batchId'] for b in own] == [batch['batchId']]
+    assert other == []

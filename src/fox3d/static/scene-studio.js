@@ -1171,7 +1171,7 @@
       $('single-photoreal-box').hidden = false;
       $('single-photoreal-status').textContent = '送出中…';
       $('single-photoreal-status').className = 'badge warn';
-      $('single-photoreal-content').innerHTML = '<div class="photoreal-loading">Blender Cycles 光追算圖中（約 10～20 秒），之後交給 GPU 艦隊重拍實景…</div>';
+      $('single-photoreal-content').replaceChildren(node('div', 'photoreal-loading', 'Blender Cycles 光追算圖中（約 10～20 秒），之後交給 GPU 艦隊重拍實景…'));
       await submitBatch({
         cabinet: state.cabinet,
         currentScene: state.currentScene,
@@ -1234,10 +1234,15 @@
     return `GPU 艦隊 Blender 光追中…${note}`;
   }
 
+  function isBadState(value) {
+    const status = String(value || '').toLowerCase();
+    return ['failed', 'blocked', 'mock', 'partial', 'interrupted', 'cancelled'].includes(status) || status.startsWith('blocked_');
+  }
+
   function describeStage(batch, item) {
     if (item.state === 'cancelled') return { cls: 'is-failed', text: '已取消' };
     if (item.state === 'interrupted') return { cls: 'is-failed', text: '已中斷' };
-    if (item.state === 'failed') return { cls: 'is-failed', text: `失敗：${item.error || '未知錯誤'}` };
+    if (isBadState(item.state) || (item.blenderEngine !== 'local' && isBadState(item.fleetStatus))) return { cls: 'is-failed', text: `失敗：${item.error || item.progressNote || item.fleetStatus || item.state}` };
     if (item.state === 'queued') {
       if (item.fleetTaskId) {
         const note = item.progressNote ? `（${friendlyFleetNote(item.progressNote)}）` : '';
@@ -1261,9 +1266,9 @@
       if (batch.state === 'interrupted') return { cls: 'is-failed', text: '已中斷' };
       return { cls: 'is-failed', text: `失敗：${item.error || '未完成'}` };
     }
-    if (['failed', 'blocked', 'mock'].includes(String(item.aiState || '').toLowerCase())) return { cls: 'is-failed', text: `AI 實景失敗：${item.aiError || item.aiState}（光追圖仍可用）` };
-    if (item.aiState === 'partial') return { cls: 'is-failed', text: '部分 AI 變化失敗' };
-    if ((item.aiVariants || []).some(v => ['failed', 'blocked', 'mock'].includes(String(v.state || '').toLowerCase()))) return { cls: 'is-failed', text: '部分 AI 變化失敗' };
+    if (String(item.aiState || '').toLowerCase() === 'partial') return { cls: 'is-failed', text: '部分 AI 變化失敗' };
+    if (isBadState(item.aiState)) return { cls: 'is-failed', text: `AI 實景失敗：${item.aiError || item.aiState}（光追圖仍可用）` };
+    if ((item.aiVariants || []).some(v => isBadState(v.state))) return { cls: 'is-failed', text: '部分 AI 變化失敗' };
     const where = item.blenderEngine === 'fleet' ? '艦隊' : (item.blenderEngine === 'local' ? '本機' : '');
     const meta = item.renderTimeSec ? ` · ${where}Blender ${item.renderTimeSec}s ${item.device || ''}` : (where ? ` · ${where}光追` : '');
     return { cls: 'is-done', text: `完成${meta}` };
@@ -1393,7 +1398,7 @@
       if (source.state !== 'succeeded') {
         const loading = document.createElement('div');
         loading.className = 'photoreal-loading';
-        loading.textContent = ['failed', 'blocked', 'mock'].includes(String(source.state || '').toLowerCase()) ? `失敗：${source.note || source.state}` : (source.note || 'GPU 艦隊處理中…');
+        loading.textContent = isBadState(source.state) ? `失敗：${source.note || source.state}` : (source.note || 'GPU 艦隊處理中…');
         block.append(loading);
       } else {
         const img = document.createElement('img');
@@ -1455,8 +1460,8 @@
       return { state: 'interrupted', label: '已中斷', badgeCls: 'badge bad' };
     }
     const aiFailed = (b?.items || []).some(item =>
-      ['failed', 'blocked', 'mock', 'partial'].includes(String(item.aiState || '').toLowerCase()) ||
-      (item.aiVariants || []).some(v => ['failed', 'blocked', 'mock'].includes(String(v.state || '').toLowerCase())));
+      isBadState(item.state) || (item.blenderEngine !== 'local' && isBadState(item.fleetStatus)) || isBadState(item.aiState) ||
+      (item.aiVariants || []).some(v => isBadState(v.state)));
     if (st === 'failed' || failed > 0 || aiFailed || st !== 'completed') {
       return { state: 'failed', label: '失敗', badgeCls: 'badge bad' };
     }
@@ -1799,7 +1804,7 @@
         state.pollTimer = setTimeout(() => pollBlenderBatch(batchId), 2500);
       } else {
         const aiCount = (batch.items || []).reduce((n, it) => n + (it.aiVariants || []).filter(v => v.state === 'succeeded').length, 0);
-        const success = batch.state === 'completed' && !batch.failed && !(batch.items || []).some(it => ['failed', 'blocked', 'mock', 'partial'].includes(String(it.aiState || '').toLowerCase()) || (it.aiVariants || []).some(v => ['failed', 'blocked', 'mock'].includes(String(v.state || '').toLowerCase())));
+        const success = batchStatusInfo(batch).state === 'completed';
         notify(success ? `批次完成：${batch.succeeded}/${batch.total} 組光追圖${aiCount ? `、${aiCount} 張地端 AI 實景` : ''}。` : (batch.state === 'cancelled' ? '批次已取消。' : '批次失敗或已中斷。'), !success);
         refreshEngineStatus();
       }
@@ -2562,7 +2567,12 @@
 
   const box = document.createElement('div');
   box.id = 'img-lightbox';
-  box.innerHTML = '<img alt=""><div class="lb-hint">點圖放大／縮小 · 點背景或按 Esc 關閉</div>';
+  const img = document.createElement('img');
+  img.alt = '';
+  const hint = document.createElement('div');
+  hint.className = 'lb-hint';
+  hint.textContent = '點圖放大／縮小 · 點背景或按 Esc 關閉';
+  box.append(img, hint);
   document.body.appendChild(box);
   const big = box.querySelector('img');
 
