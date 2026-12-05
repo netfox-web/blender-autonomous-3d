@@ -1478,8 +1478,23 @@ class EcommerceSceneStore:
     @staticmethod
     def _batch_effective_state(doc: dict[str, Any]) -> str:
         raw_state = str(doc.get("state") or "")
-        if raw_state == "completed" and int(doc.get("failed") or 0) > 0:
-            return "failed"
+        def bad(value: Any) -> bool:
+            state = str(value or "").lower()
+            return state in {"failed", "blocked", "mock", "partial", "interrupted", "cancelled"} or state.startswith("blocked_")
+
+        if raw_state == "completed":
+            if int(doc.get("failed") or 0) > 0:
+                return "failed"
+            for item in doc.get("items") or []:
+                if not isinstance(item, dict):
+                    continue
+                variants = item.get("aiVariants")
+                if (bad(item.get("state")) or bad(item.get("aiState"))
+                    or (item.get("blenderEngine") != "local" and bad(item.get("fleetStatus")))
+                    or (isinstance(variants, list) and any(
+                        isinstance(v, dict) and bad(v.get("state")) for v in variants
+                    ))):
+                    return "failed"
         return raw_state
 
     def list_batches(
