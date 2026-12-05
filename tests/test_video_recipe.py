@@ -16,13 +16,20 @@ from fox3d.video_recipe import (
     close_numbers,
     door_world_matrix,
     expected_objects,
+    assembly_local_poses,
+    assembly_world_matrix,
+    attachment_world_matrix,
     fixture_worker_metadata,
     frame_plan,
     handle_world_matrix,
     identity_matrix,
     make_recipe,
+    seal_assembly_spec,
+    require_assembly_closed_geometry,
     require_fixture_closed_geometry,
+    validate_assembly_authority,
     validate_fixture_authority,
+    worker_rigid_locals,
 )
 
 PRESETS = {
@@ -158,6 +165,7 @@ def test_fixture_authority_plans_door_frames_without_real_open(cabinet):
     assert validate_fixture_authority(spec)["authorityHash"] == spec["authorityHash"]
     meta = fixture_worker_metadata()
     assert meta["doorOpenReal"] is False
+    assert meta["assemblyExplodeReal"] is False
     assert meta["authorityKind"] == "FIXTURE_AUTHORITY"
     assert meta["liveProviderReady"] is False
     assert meta["liveH3MaxProviderReady"] is False
@@ -190,6 +198,7 @@ def test_fixture_authority_plans_door_frames_without_real_open(cabinet):
         {"liveH3MaxProviderReady": True},
         {"liveLtx25ProviderReady": True},
         {"claim": "REAL"},
+        {"assemblyExplodeReal": True},
         {"authorityKind": "MEASURED_AUTHORITY"},
         {"articulationAuthority": {"claim": "REAL", "pivot": [0, 0, 0]}},
     ],
@@ -300,6 +309,219 @@ def test_handle_world_matrix_applies_the_door_rigid_delta():
         articulated_local_poses(poses, {row["objectName"]: row}, {row["objectName"] + ".HANDLE": {"matrix": None}})
     without = dict(articulated_local_poses(poses, {row["objectName"]: row}, {}))
     assert row["objectName"] + ".HANDLE" not in without
+
+
+def _assembly_identity(engineering):
+    from fox3d.parametric import CabinetSpec
+
+    return {
+        "tenantId": engineering["tenantId"],
+        "productId": engineering["productId"],
+        "sku": "RECIPE-SKU",
+        "productVersion": 1,
+        "engineeringHash": CabinetSpec.model_validate(engineering).engineering_hash(),
+    }
+
+
+def _assembly_spec(engineering, identity=None):
+    import hashlib
+
+    objects = expected_objects(engineering)
+    identity = identity or _assembly_identity(engineering)
+    components = []
+    door_index = 0
+    held = False
+    for part in engineering["components"]:
+        name = part.get("partName")
+        if type(name) is not str or name not in objects or "." in name:
+            continue
+        role = part.get("role")
+        if role == "door":
+            door_index += 1
+            delta = [0.0, -0.12 * door_index, 0.03 * door_index]
+        elif not held:
+            delta = [0.0, 0.0, 0.0]
+            held = True
+        else:
+            delta = [0.04, -0.05, 0.02]
+        components.append({
+            "componentId": part["partId"],
+            "objectName": name,
+            "role": role,
+            "parentComponentId": "PRODUCT_ROOT",
+            "closedLocalTransform": objects[name]["matrix"],
+            "delta": delta,
+        })
+    record = {
+        "schema": "ASSEMBLY_EXPLODE_SPEC_V1",
+        "identity": {key: identity[key] for key in ("tenantId", "productId", "sku", "productVersion", "engineeringHash")},
+        "authorityRevision": 1,
+        "authoritySource": {
+            "kind": "FIXTURE_AUTHORITY",
+            "reference": "fixture://assembly-explode",
+            "sourceHash": hashlib.sha256(b"FAKE_ASSEMBLY_FIXTURE_NOT_A_SECRET").hexdigest(),
+        },
+        "components": components,
+    }
+    return seal_assembly_spec(record), objects
+
+
+def test_fixture_authority_plans_assembly_frames_without_real_explode(cabinet):
+    spec, _objects = _assembly_spec(cabinet["engineering"])
+    recipe = _recipe(cabinet, "ASSEMBLY_EXPLODE_10S", fps=1)
+    verified = articulation_gate(recipe, spec)
+    bound = {"assemblyAuthority": spec, "identity": copy.deepcopy(spec["identity"]), "assemblyExplodeReal": False}
+    assert articulation_gate(recipe, bound)["authorityHash"] == spec["authorityHash"]
+    assert verified["authoritySource"]["kind"] == "FIXTURE_AUTHORITY"
+    assert validate_assembly_authority(spec)["authorityHash"] == spec["authorityHash"]
+    meta = fixture_worker_metadata()
+    assert meta["assemblyExplodeReal"] is False
+    assert meta["doorOpenReal"] is False
+    assert meta["authorityKind"] == "FIXTURE_AUTHORITY"
+    assert meta["liveProviderReady"] is False
+    assert meta["liveH3MaxProviderReady"] is False
+    assert meta["liveLtx25ProviderReady"] is False
+    assert frame_plan(recipe, 0)["articulation"] == []
+    first = frame_plan(recipe, 0, spec)["articulation"]
+    last = frame_plan(recipe, recipe["frameCount"] - 1, spec)["articulation"]
+    assert first and all(row["offset"] == [0.0, 0.0, 0.0] for row in first)
+    assert all(
+        row["assemblyExplodeReal"] is False and row["doorOpenReal"] is False and row["authorityKind"] == "FIXTURE_AUTHORITY"
+        for row in first + last
+    )
+    by_name = {row["objectName"]: row for row in last}
+    for component in spec["components"]:
+        assert by_name[component["objectName"]]["delta"] == pytest.approx(component["delta"])
+        assert by_name[component["objectName"]]["offset"] == pytest.approx(component["delta"])
+    door = next(row for row in spec["components"] if any(abs(item) > 0 for item in row["delta"]))
+    mid = next(row for row in frame_plan(recipe, 5, spec)["articulation"] if row["objectName"] == door["objectName"])
+    u = 5 / 9
+    u = u * u * (3 - 2 * u)
+    assert mid["offset"] == pytest.approx([item * u for item in door["delta"]])
+    assert frame_plan(recipe, 0, spec)["productMatrix"] == frame_plan(recipe, 0)["productMatrix"]
+    assert require_assembly_closed_geometry(spec, cabinet["engineering"])["authorityHash"] == spec["authorityHash"]
+
+
+@pytest.mark.parametrize(
+    "wrapper",
+    [
+        {"assemblyExplodeReal": True},
+        {"doorOpenReal": True},
+        {"liveProviderReady": True},
+        {"liveH3MaxProviderReady": True},
+        {"liveLtx25ProviderReady": True},
+        {"claim": "REAL"},
+        {"authorityKind": "MEASURED_AUTHORITY"},
+        {"assemblyAuthority": {"claim": "REAL", "delta": [0, 0, 1]}},
+    ],
+)
+def test_assembly_plan_rejects_real_measured_and_unsealed_claims(cabinet, wrapper):
+    recipe = _recipe(cabinet, "ASSEMBLY_EXPLODE_10S", fps=1)
+    spec, _objects = _assembly_spec(cabinet["engineering"])
+    payload = {"assemblyAuthority": spec, "identity": spec["identity"], **wrapper}
+    with pytest.raises(ValueError, match="BLOCKED_ASSEMBLY_AUTHORITY"):
+        articulation_gate(recipe, payload)
+    with pytest.raises(ValueError, match="BLOCKED_ASSEMBLY_AUTHORITY"):
+        frame_plan(recipe, 0, payload)
+
+
+@pytest.mark.parametrize("payload", [None, [], "explode", 0, {"schema": "ASSEMBLY_EXPLODE_SPEC_V1"}, {}])
+def test_assembly_authority_rejects_malformed(cabinet, payload):
+    recipe = _recipe(cabinet, "ASSEMBLY_EXPLODE_10S", fps=1)
+    with pytest.raises(ValueError, match="BLOCKED_ASSEMBLY_AUTHORITY"):
+        articulation_gate(recipe, payload)
+
+
+def test_assembly_closed_geometry_rejects_shifted_and_incomplete(cabinet):
+    spec, objects = _assembly_spec(cabinet["engineering"])
+    shifted = {key: copy.deepcopy(value) for key, value in spec.items() if key != "authorityHash"}
+    for row in shifted["components"]:
+        for axis in range(3):
+            row["closedLocalTransform"][axis][3] += 10.0
+    sealed = seal_assembly_spec(shifted)
+    assert sealed["identity"]["engineeringHash"] == spec["identity"]["engineeringHash"]
+    assert validate_assembly_authority(sealed)["authorityHash"] == sealed["authorityHash"]
+    with pytest.raises(ValueError, match="BLOCKED_ASSEMBLY_AUTHORITY"):
+        require_assembly_closed_geometry(sealed, cabinet["engineering"])
+    dropped = {key: copy.deepcopy(value) for key, value in spec.items() if key != "authorityHash"}
+    dropped["components"].pop()
+    dropped_seal = seal_assembly_spec(dropped)
+    with pytest.raises(ValueError, match="BLOCKED_ASSEMBLY_AUTHORITY"):
+        require_assembly_closed_geometry(dropped_seal, cabinet["engineering"])
+    renamed = {key: copy.deepcopy(value) for key, value in spec.items() if key != "authorityHash"}
+    renamed["components"][0]["role"] = "not-a-role"
+    with pytest.raises(ValueError, match="BLOCKED_ASSEMBLY_AUTHORITY"):
+        require_assembly_closed_geometry(seal_assembly_spec(renamed), cabinet["engineering"])
+    zero = {key: copy.deepcopy(value) for key, value in spec.items() if key != "authorityHash"}
+    for row in zero["components"]:
+        row["delta"] = [0.0, 0.0, 0.0]
+    with pytest.raises(ValueError, match="BLOCKED_ASSEMBLY_AUTHORITY"):
+        seal_assembly_spec(zero)
+    huge = {key: copy.deepcopy(value) for key, value in spec.items() if key != "authorityHash"}
+    huge["components"][0]["delta"] = [0.0, 9.0, 0.0]
+    with pytest.raises(ValueError, match="BLOCKED_ASSEMBLY_AUTHORITY"):
+        seal_assembly_spec(huge)
+    nan = {key: copy.deepcopy(value) for key, value in spec.items() if key != "authorityHash"}
+    nan["components"][0]["delta"] = [0.0, float("nan"), 0.0]
+    with pytest.raises(ValueError, match="BLOCKED_ASSEMBLY_AUTHORITY"):
+        seal_assembly_spec(nan)
+    measured = {key: copy.deepcopy(value) for key, value in spec.items() if key != "authorityHash"}
+    measured["authoritySource"]["kind"] = "MEASURED_AUTHORITY"
+    with pytest.raises(ValueError, match="BLOCKED_ASSEMBLY_AUTHORITY"):
+        seal_assembly_spec(measured)
+    assert close_numbers(spec["components"][0]["closedLocalTransform"], objects[spec["components"][0]["objectName"]]["matrix"])
+
+
+def test_handle_and_hinge_follow_the_door_explode_delta(cabinet):
+    spec, objects = _assembly_spec(cabinet["engineering"])
+    recipe = _recipe(cabinet, "ASSEMBLY_EXPLODE_10S", fps=1)
+    door = next(row for row in spec["components"] if row["role"] == "door")
+    name = door["objectName"]
+    handle = objects[name + ".HANDLE"]["matrix"]
+    hinge = objects[name + ".HINGE"]["matrix"]
+    opened = dict(worker_rigid_locals(recipe, recipe["frameCount"] - 1, spec, objects))
+    closed = dict(worker_rigid_locals(recipe, 0, spec, objects))
+    assert close_numbers(closed[name + ".HANDLE"], handle)
+    assert close_numbers(closed[name + ".HINGE"], hinge)
+    assert [opened[name + ".HANDLE"][index][3] - handle[index][3] for index in range(3)] == pytest.approx(door["delta"])
+    assert [opened[name + ".HINGE"][index][3] - hinge[index][3] for index in range(3)] == pytest.approx(door["delta"])
+    assert [opened[name][index][3] - objects[name]["matrix"][index][3] for index in range(3)] == pytest.approx(door["delta"])
+    for index in range(3):
+        for column in range(3):
+            assert opened[name + ".HANDLE"][index][column] == pytest.approx(handle[index][column])
+            assert opened[name][index][column] == pytest.approx(objects[name]["matrix"][index][column])
+    world_handle = attachment_world_matrix(identity_matrix(), door["delta"], handle)
+    assert close_numbers(world_handle, opened[name + ".HANDLE"])
+    assert close_numbers(assembly_world_matrix(identity_matrix(), door, door["delta"]), opened[name])
+    held = next(row for row in spec["components"] if row["delta"] == [0.0, 0.0, 0.0])
+    assert close_numbers(opened[held["objectName"]], objects[held["objectName"]]["matrix"])
+    other = next(row for row in spec["components"] if row["role"] == "door" and row["objectName"] != name)
+    assert [opened[other["objectName"] + ".HANDLE"][index][3] - objects[other["objectName"] + ".HANDLE"]["matrix"][index][3] for index in range(3)] == pytest.approx(other["delta"])
+    assert not close_numbers(opened[other["objectName"] + ".HANDLE"], opened[name + ".HANDLE"])
+    poses = [{"objectName": name, "offset": door["delta"]}]
+    planned = dict(assembly_local_poses(poses, {name: door}, objects))
+    assert close_numbers(planned[name + ".HANDLE"], attachment_world_matrix(identity_matrix(), door["delta"], handle))
+    assert name + ".HINGE" in planned
+    with pytest.raises(ValueError, match="assembly_object_missing"):
+        assembly_local_poses(poses, {}, objects)
+    with pytest.raises(ValueError, match="assembly_attachment_missing"):
+        assembly_local_poses(poses, {name: door}, {name + ".HANDLE": {"matrix": None}})
+    assert worker_rigid_locals(_recipe(cabinet, "HERO_ORBIT_8S", fps=1), 0, None, objects) == []
+
+
+def test_foreign_assembly_identity_cannot_borrow_fixture(cabinet):
+    spec, _objects = _assembly_spec(cabinet["engineering"])
+    recipe = _recipe(cabinet, "ASSEMBLY_EXPLODE_10S", fps=1)
+    foreign = {"assemblyAuthority": spec, "identity": {**spec["identity"], "sku": "OTHER-SKU"}}
+    other_tenant = {"assemblyAuthority": spec, "identity": {**spec["identity"], "tenantId": "other-tenant"}}
+    with pytest.raises(ValueError, match="BLOCKED_ASSEMBLY_AUTHORITY"):
+        articulation_gate(recipe, foreign)
+    with pytest.raises(ValueError, match="BLOCKED_ASSEMBLY_AUTHORITY"):
+        articulation_gate(recipe, other_tenant)
+    with pytest.raises(ValueError, match="BLOCKED_ASSEMBLY_AUTHORITY"):
+        validate_assembly_authority(foreign)
+    with pytest.raises(ValueError, match="BLOCKED_ARTICULATION_AUTHORITY"):
+        articulation_gate(_recipe(cabinet, "DOOR_OPEN_8S", fps=1), spec)
 
 
 def test_foreign_video_identity_cannot_borrow_fixture(cabinet):

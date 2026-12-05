@@ -17,8 +17,8 @@ sys.modules["fox3d"] = package
 import blender_job as core
 from fox3d.video_recipe import (
     ROLES, validate_recipe, frame_plan, articulation_gate, fixture_worker_metadata,
-    close_numbers, compose_transform, articulated_local_poses, validate_fixture_authority,
-    require_fixture_closed_geometry,
+    close_numbers, compose_transform, worker_rigid_locals, validate_fixture_authority,
+    require_fixture_closed_geometry, validate_assembly_authority, require_assembly_closed_geometry,
 )
 
 
@@ -32,17 +32,31 @@ def observe_objects(created):
             for name, obj in created.items()}
 
 
-def apply_door_keyframes(created, poses, components, frame, rests):
-    """Key each door and carry its `.HANDLE` by the same parent-local rigid delta."""
+def apply_rigid_keyframes(created, pairs, frame, missing):
+    """Key each authorized rigid pose. Attachments are already in ``pairs``."""
     from mathutils import Matrix
-    for name, local in articulated_local_poses(poses, components, rests):
+    for name, local in pairs:
         obj = created.get(name)
         if obj is None:
-            raise ValueError("door_handle_missing" if name.endswith(".HANDLE") else "door_object_missing")
+            raise ValueError(missing(name))
         obj.matrix_parent_inverse = Matrix.Identity(4)
         obj.matrix_local = Matrix(local)
         for channel in ("location", "rotation_euler", "scale"):
             obj.keyframe_insert(data_path=channel, frame=frame)
+
+
+def _door_missing(name):
+    return "door_handle_missing" if name.endswith(".HANDLE") else "door_object_missing"
+
+
+def _assembly_missing(name):
+    return "assembly_attachment_missing" if "." in name else "assembly_object_missing"
+
+
+def _pose_error(name, assembly):
+    if assembly:
+        return "assembly_attachment_pose_not_applied" if "." in name else "assembly_pose_not_applied"
+    return "door_handle_pose_not_applied" if name.endswith(".HANDLE") else "door_pose_not_applied"
 
 
 def observe_context(created):
@@ -103,25 +117,32 @@ def run(job):
     view.use_pass_z = True; view.use_pass_normal = True
     view.use_pass_object_index = True; view.use_pass_material_index = True
     started = time.monotonic(); frames = []; outputs = {}
-    door_components = None
-    door_rests = None
+    motion = None
     if recipe["recipeId"] == "DOOR_OPEN_8S":
         verified_doors = validate_fixture_authority(a)
         require_fixture_closed_geometry(verified_doors, a.get("engineering"))
-        door_components = {row["objectName"]: row for row in verified_doors["components"]}
-        door_rests = a.get("objects")
-        if type(door_rests) is not dict:
+        if type(a.get("objects")) is not dict:
             raise ValueError("door_handle_missing")
+        motion = "door"
+    elif recipe["recipeId"] == "ASSEMBLY_EXPLODE_10S":
+        verified_parts = validate_assembly_authority(a)
+        require_assembly_closed_geometry(verified_parts, a.get("engineering"))
+        if type(a.get("objects")) is not dict:
+            raise ValueError("assembly_attachment_missing")
+        motion = "assembly"
     for index in range(recipe["frameCount"]):
         if core._cancelled(job):
             raise ValueError("cancelled")
-        plan = frame_plan(recipe, index, a if door_components is not None else None); scene.frame_set(index+1)
+        plan = frame_plan(recipe, index, a if motion is not None else None); scene.frame_set(index+1)
         camera.location = plan["location"]
         camera.rotation_euler = (Vector(cfg["lookAt"])-camera.location).to_track_quat('-Z', 'Y').to_euler()
         camera.keyframe_insert(data_path="location", frame=index+1)
         camera.keyframe_insert(data_path="rotation_euler", frame=index+1)
-        if door_components is not None:
-            apply_door_keyframes(created, plan["articulation"], door_components, index+1, door_rests)
+        pairs = []
+        if motion is not None:
+            pairs = worker_rigid_locals(recipe, index, a, a["objects"])
+            missing = _assembly_missing if motion == "assembly" else _door_missing
+            apply_rigid_keyframes(created, pairs, index+1, missing)
         bpy.context.view_layer.update()
         records = {}
         roles={**ROLES,**({'context_mask':'png'} if room else {})}
@@ -161,12 +182,12 @@ def run(job):
         f = recipe["width"]*camera.data.lens/camera.data.sensor_width
         context_mask=records.pop('context_mask',None)
         observed = observe_objects(created)
-        if door_components is not None:
+        if motion is not None:
             root = matrix(product_root.matrix_world)
-            for name, local in articulated_local_poses(plan["articulation"], door_components, door_rests):
+            for name, local in pairs:
                 expected = compose_transform(root, local)
                 if name not in observed or not close_numbers(observed[name]["matrix"], expected):
-                    raise ValueError("door_handle_pose_not_applied" if name.endswith(".HANDLE") else "door_pose_not_applied")
+                    raise ValueError(_pose_error(name, motion == "assembly"))
         frames.append({"index": index, "timestamp": (scene.frame_current-1)/scene.render.fps,
                        "cameraMatrix": matrix(camera.matrix_world),
                        "intrinsics": [[f, 0., recipe["width"]/2], [0., f, recipe["height"]/2], [0., 0., 1.]],
@@ -191,7 +212,7 @@ def run(job):
                    "blenderJobId": job["jobId"], "frames": frames, "appliedPlacements": applied,
                    "reopened": reopened, "blenderVersion": bpy.app.version_string,
                    "device": device, "cyclesDevices": probe.get("devices"), "usedMock": False, "realBlender": True}
-    if recipe["recipeId"] == "DOOR_OPEN_8S":
+    if motion is not None:
         observation.update(fixture_worker_metadata())
     observation["cameraObserved"]={"lens":scene.camera.data.lens,"sensor":scene.camera.data.sensor_width,"sensorFit":scene.camera.data.sensor_fit,
                                   "clipStart":scene.camera.data.clip_start,"clipEnd":scene.camera.data.clip_end,
