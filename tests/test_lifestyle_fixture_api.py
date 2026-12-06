@@ -187,6 +187,11 @@ def test_platform_authority_rejects_self_consistent_artwork_tamper(platform):
     assert response.status_code == 409
     assert response.json().get('qaStatus') != 'APPROVED_FOR_ASSET_REVIEW'
     assert fake not in response.text
+    from fox3d.platform import Platform
+    restarted = TestClient(create_app(Platform(platform.root)))
+    assert restarted.post(BASE, headers=A, json={
+        'renderPackId': tampered['renderPackId'], 'briefId': 'ENTRYWAY', 'idempotencyKey': 'restart-tamper',
+    }).status_code == 409
 
 
 def test_rejected_qa_is_preserved(platform, monkeypatch):
@@ -197,3 +202,33 @@ def test_rejected_qa_is_preserved(platform, monkeypatch):
     response = TestClient(create_app(platform)).post(BASE, headers=A, json={
         'renderPackId': 'p', 'briefId': 'CHILD_ROOM', 'idempotencyKey': 'reject'})
     assert response.json()['qaStatus'] == 'REJECT_PRODUCT_DRIFT'
+
+
+def test_persisted_pack_authority_survives_restart_and_rejects_tampering(platform):
+    import sqlite3
+    from pathlib import Path
+
+    from fox3d.platform import Platform
+    from fox3d.product_truth import run_phase_841_scenario
+
+    # Start the second worker before the first one creates the pack.
+    worker = Platform(platform.root)
+    pack = run_phase_841_scenario(platform, tenant_id='tenant-a')['pack']
+    payload = {'renderPackId': pack['renderPackId'], 'briefId': 'ENTRYWAY', 'idempotencyKey': 'worker'}
+    client = TestClient(create_app(worker))
+    assert client.post(BASE, headers=B, json=payload).status_code == 404
+    response = client.post(BASE, headers=A, json=payload)
+    assert response.status_code == 200, response.text
+    assert response.json()['status'] == 'FIXTURE'
+    assert client.post(BASE, headers=A, json=payload).json() == response.json()
+
+    restarted = Platform(platform.root)
+    restart_client = TestClient(create_app(restarted))
+    response = restart_client.post(BASE, headers=A, json={**payload, 'idempotencyKey': 'restart'})
+    assert response.status_code == 200, response.text
+    art = platform.artwork.artworks[pack['artworkId']]
+    Path(art['path']).write_bytes(b'tampered artwork')
+    assert restart_client.post(BASE, headers=A, json={**payload, 'idempotencyKey': 'tampered'}).status_code == 409
+    with sqlite3.connect(platform.lifestyle_store.path) as db:
+        db.execute('DELETE FROM pack_authority WHERE tenant=? AND id=?', ('tenant-a', pack['renderPackId']))
+    assert restart_client.post(BASE, headers=A, json={**payload, 'idempotencyKey': 'missing'}).status_code == 409

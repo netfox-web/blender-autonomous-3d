@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import sqlite3
 from collections.abc import Callable
+from types import SimpleNamespace
 from typing import Any
 
 from fastapi import APIRouter, Body, Header, HTTPException, Query
@@ -19,15 +20,28 @@ _PRODUCT_TRUTH_KEYS = ("ok", "acceptanceFailures", "aovs", "productTruthAovPackR
 
 
 class LifestyleStore:
-    def __init__(self, root: Any) -> None:
+    def __init__(self, root: Any, platform: Any) -> None:
+        self.platform = platform
         self.path = root / "lifestyle_fixtures.sqlite3"
         with sqlite3.connect(self.path) as db:
             db.execute("CREATE TABLE IF NOT EXISTS packs (tenant TEXT, id TEXT, data TEXT NOT NULL, PRIMARY KEY (tenant,id))")
+            db.execute("CREATE TABLE IF NOT EXISTS pack_authority (tenant TEXT, id TEXT, data TEXT NOT NULL, PRIMARY KEY (tenant,id))")
             db.execute("CREATE TABLE IF NOT EXISTS requests (tenant TEXT, id TEXT, idem TEXT, pack TEXT, brief TEXT, data TEXT NOT NULL, PRIMARY KEY (tenant,id), UNIQUE (tenant,idem))")
 
     def save_pack(self, pack: dict[str, Any]) -> None:
+        factory = self.platform.artwork
+        placement = factory.placements.get(pack.get("placementId"))
+        authority = None
+        if placement and placement.get("tenantId") == pack.get("tenantId"):
+            surface = factory.surfaces.get(placement.get("surfaceId"))
+            artwork = factory.artworks.get(placement.get("artworkId"))
+            if surface and artwork and all(row.get("tenantId") == pack.get("tenantId") for row in (surface, artwork)):
+                authority = {"placement": placement, "surface": surface, "artwork": artwork}
         with sqlite3.connect(self.path) as db:
             db.execute("INSERT INTO packs VALUES (?,?,?)", (pack['tenantId'], pack['renderPackId'], json.dumps(pack)))
+            db.execute("DELETE FROM pack_authority WHERE tenant=? AND id=?", (pack['tenantId'], pack['renderPackId']))
+            if authority:
+                db.execute("INSERT INTO pack_authority VALUES (?,?,?)", (pack['tenantId'], pack['renderPackId'], json.dumps(authority)))
 
 
 def _authoritative_expected(platform: Any, pack: dict[str, Any]) -> dict[str, Any]:
@@ -49,9 +63,29 @@ def _authoritative_expected(platform: Any, pack: dict[str, Any]) -> dict[str, An
     scene = scene_recipe if isinstance(scene_recipe, dict) and scene_recipe else None
     engineering_hash = pack.get("engineeringHash")
     engineering = {"engineeringHash": engineering_hash} if isinstance(engineering_hash, str) else None
+    authority_platform = platform
+    if placement_id not in platform.artwork.placements:
+        with sqlite3.connect(platform.lifestyle_store.path) as db:
+            row = db.execute("SELECT data FROM pack_authority WHERE tenant=? AND id=?",
+                             (pack.get("tenantId"), pack.get("renderPackId"))).fetchone()
+        if row:
+            try:
+                records = json.loads(row[0])
+                placement, surface, artwork = (records[k] for k in ("placement", "surface", "artwork"))
+                tenant = pack.get("tenantId")
+                if (all(isinstance(r, dict) and r.get("tenantId") == tenant for r in (placement, surface, artwork))
+                        and placement.get("placementId") == placement_id
+                        and placement.get("surfaceId") == surface.get("surfaceId")
+                        and placement.get("artworkId") == artwork.get("artworkId")):
+                    factory = SimpleNamespace(placements={placement_id: placement},
+                        surfaces={surface["surfaceId"]: surface}, artworks={artwork["artworkId"]: artwork},
+                        applied_identity=platform.artwork.applied_identity)
+                    authority_platform = SimpleNamespace(artwork=factory)
+            except (KeyError, TypeError, ValueError):
+                pass
     try:
         derived = derive_canonical_expected_identity(
-            platform,
+            authority_platform,
             tenant_id=str(pack.get("tenantId") or ""),
             placement={"placementId": placement_id},
             engineering=engineering,
