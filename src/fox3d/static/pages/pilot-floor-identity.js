@@ -43,6 +43,7 @@
       pending = true; yes.disabled = no.disabled = true;
       try {
         const result = await request(path, {method: 'POST', body: snapshot}, tid);
+        if (result.status === 'BLOCKED' || result.stale === true || result.valid === false) throw new Error('工單已過期或遭封鎖');
         if (body.idempotencyKey) {
           const {idempotencyKey, ...values} = body;
           attempts.delete(JSON.stringify([tid, path, ...Object.values(values)]));

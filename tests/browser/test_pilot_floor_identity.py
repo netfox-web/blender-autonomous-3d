@@ -177,3 +177,29 @@ def test_offline_identity_actions_and_traveler(admin_page, admin_server):
     dialog.get_by_role('button', name='確認').click()
     expect(panel.get_by_role('status')).to_contain_text('操作失敗')
     expect(panel).not_to_contain_text('已發佈')
+
+
+def test_publish_retry_and_download(admin_page, admin_server):
+    page = admin_page
+    keys = []
+    def publish(route):
+        keys.append(route.request.post_data_json['idempotencyKey'])
+        if len(keys) == 1:
+            route.abort()
+        else:
+            route.fulfill(json={'assetId': 'asset1', 'sha256': 'abc', 'downloadUrl': '/api/assets/asset1'})
+    page.route('**/api/pilot/work-orders/**/traveler/publish', publish)
+    page.route('**/api/assets/asset1', lambda route: route.fulfill(body='traveler'))
+    page.goto(admin_server['base_url'] + '/admin/pilot-floor')
+    panel = page.locator('#panel-operator')
+    panel.get_by_placeholder('工單編號').fill('wo1')
+    panel.get_by_role('button', name='發佈工單').click()
+    dialog = panel.locator('dialog')
+    dialog.get_by_role('button', name='確認').click()
+    expect(panel.get_by_role('status')).to_contain_text('操作失敗')
+    dialog.get_by_role('button', name='確認').click()
+    expect(panel).to_contain_text('已發佈，SHA-256：abc')
+    assert keys[0] == keys[1]
+    with page.expect_request('**/api/assets/asset1') as sent:
+        panel.get_by_text('下載工單').click()
+    assert sent.value.headers['x-tenant-id'] == page.locator('#pf-tenant').input_value().strip()
