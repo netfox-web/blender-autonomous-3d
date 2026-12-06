@@ -1350,6 +1350,7 @@ class ProductTruthFactory:
         pack["productTruthRenderPackReady"] = bool(pack["realArtworkPreviewReady"])
         pack["acceptanceFailures"] = validate_product_truth_render_pack(pack, expected_identity=authoritative_expected, plat=self.platform)
         pack["ok"] = not pack["acceptanceFailures"]
+        self.platform.lifestyle_store.save_pack(pack)
         return pack
 
 
