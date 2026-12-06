@@ -688,7 +688,35 @@
     if (el) el.scrollIntoView({ block: 'start' });
   }
 
+  function loadLifestyle() {
+    var pinned = tenant();
+    $('lf-list').textContent = '';
+    api('GET', '/api/readiness/lifestyle-fixtures/requests', undefined, pinned).then(function (r) {
+      if (pinned !== tenant()) return;
+      var list = $('lf-list'); list.textContent = '';
+      if (!r.ok) { $('lf-status').textContent = '載入失敗'; return; }
+      (r.data.items || []).forEach(function (item) {
+        var li = document.createElement('li');
+        li.textContent = item.briefId + ' · ' + item.status + ' · QA: ' + item.qaStatus + ' · ' + item.truthLabel;
+        list.appendChild(li);
+      });
+    }).catch(function () { if (pinned === tenant()) $('lf-status').textContent = '載入失敗：網路錯誤'; });
+  }
+
   function boot() {
+    var submit = $('lf-submit');
+    if (submit) submit.addEventListener('click', function () {
+      if (submit.disabled) return;
+      var pinned = tenant();
+      var body = {renderPackId: $('lf-pack').value.trim(), briefId: $('lf-brief').value, idempotencyKey: $('lf-key').value.trim()};
+      submit.disabled = true;
+      $('lf-status').textContent = '處理中…';
+      api('POST', '/api/readiness/lifestyle-fixtures/requests', body, pinned).then(function (r) {
+        if (pinned !== tenant()) return;
+        $('lf-status').textContent = r.ok ? (r.data.status + ' · QA: ' + r.data.qaStatus + ' · ' + r.data.truthLabel) : '操作失敗（HTTP ' + r.status + '）';
+        if (pinned === tenant()) loadLifestyle();
+      }).catch(function () { $('lf-status').textContent = '操作失敗：網路錯誤'; }).finally(function () { submit.disabled = false; });
+    });
     try {
       var t = localStorage.getItem('fox3d.tenant');
       if (t && $('rd-tenant')) $('rd-tenant').value = t;
@@ -696,6 +724,7 @@
     if ($('rd-tenant')) {
       $('rd-tenant').addEventListener('change', function (e) {
         try { localStorage.setItem('fox3d.tenant', e.target.value.trim()); } catch (x) { /* */ }
+        loadLifestyle();
         loadOverview();
         loadKpi();
         loadPhysical();
@@ -705,6 +734,7 @@
         loadSnapshots();
       });
     }
+    loadLifestyle();
     var reloadBtn = $('rd-reload-overview');
     if (reloadBtn) reloadBtn.addEventListener('click', loadOverview);
 
