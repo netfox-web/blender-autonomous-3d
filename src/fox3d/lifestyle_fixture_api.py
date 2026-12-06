@@ -53,7 +53,10 @@ def lifestyle_router(provider: Callable[[], Any]) -> APIRouter:
             pack = json.loads(row[0])
             expected = pack.get("expectedIdentity") or {}
             if (pack.get("tenantId") != tenant or pack.get("renderPackId") != pack_id
-                    or not pack.get("engineeringHash") or expected.get("engineeringHash") != pack.get("engineeringHash")):
+                    or not pack.get("engineeringHash") or expected.get("canonicalAuthorityValid") is False
+                    or expected.get("engineeringHash") != pack.get("engineeringHash")
+                    or any(expected.get(k) is not None and expected[k] != pack.get(k)
+                           for k in ("artworkHash", "placementHash", "finalUvHash", "cameraRecipeHash", "sceneRecipeHash"))):
                 raise HTTPException(409, "來源 lineage 無效")
             request_id = new_id()
             gateway = GenerativeRenderGateway(provider(), fixture_adapter=FixtureCandidateAdapter())

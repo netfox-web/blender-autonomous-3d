@@ -690,6 +690,7 @@
 
   function loadLifestyle() {
     var pinned = tenant();
+    $('lf-list').textContent = '';
     api('GET', '/api/readiness/lifestyle-fixtures/requests', undefined, pinned).then(function (r) {
       if (pinned !== tenant()) return;
       var list = $('lf-list'); list.textContent = '';
@@ -699,7 +700,7 @@
         li.textContent = item.briefId + ' · ' + item.status + ' · QA: ' + item.qaStatus + ' · ' + item.truthLabel;
         list.appendChild(li);
       });
-    }).catch(function () { $('lf-status').textContent = '載入失敗：網路錯誤'; });
+    }).catch(function () { if (pinned === tenant()) $('lf-status').textContent = '載入失敗：網路錯誤'; });
   }
 
   function boot() {
@@ -711,11 +712,11 @@
       submit.disabled = true;
       $('lf-status').textContent = '處理中…';
       api('POST', '/api/readiness/lifestyle-fixtures/requests', body, pinned).then(function (r) {
+        if (pinned !== tenant()) return;
         $('lf-status').textContent = r.ok ? (r.data.status + ' · QA: ' + r.data.qaStatus + ' · ' + r.data.truthLabel) : '操作失敗（HTTP ' + r.status + '）';
         if (pinned === tenant()) loadLifestyle();
       }).catch(function () { $('lf-status').textContent = '操作失敗：網路錯誤'; }).finally(function () { submit.disabled = false; });
     });
-    loadLifestyle();
     try {
       var t = localStorage.getItem('fox3d.tenant');
       if (t && $('rd-tenant')) $('rd-tenant').value = t;
@@ -733,6 +734,7 @@
         loadSnapshots();
       });
     }
+    loadLifestyle();
     var reloadBtn = $('rd-reload-overview');
     if (reloadBtn) reloadBtn.addEventListener('click', loadOverview);
 
