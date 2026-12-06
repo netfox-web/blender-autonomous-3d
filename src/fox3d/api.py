@@ -586,17 +586,29 @@ def create_app(platform: Platform | None = None) -> FastAPI:
     @app.get("/api/assets/{asset_id}")
     def read_asset(asset_id: str, x_tenant_id: str | None = Header(default=None)) -> FileResponse:
         tid = require_tenant(x_tenant_id)
+        dam = get_platform().dam
         try:
-            obj = get_platform().dam.get(asset_id, tenant_id=tid)
+            obj = dam.get(asset_id, tenant_id=tid)
         except (KeyError, PermissionError) as exc:
             raise HTTPException(404, "Asset not found") from exc
         path = Path(obj.path)
+        try:
+            resolved = path.resolve()
+            valid = (
+                not path.is_symlink()
+                and resolved.is_relative_to(dam.root.resolve())
+                and resolved.is_file()
+            )
+        except OSError:
+            valid = False
+        if not valid:
+            raise HTTPException(404, "Asset not found")
         media = "image/png" if path.suffix.lower() == ".png" else "application/octet-stream"
         # Tenant-scoped bytes keyed only by URL: without these headers a browser
         # may heuristically cache the response (ETag/Last-Modified) and serve it
         # to a later fetch that sends a different X-Tenant-Id (issue #292).
         return FileResponse(
-            path,
+            resolved,
             media_type=media,
             headers={"Cache-Control": "private, no-store", "Vary": "X-Tenant-Id", "X-Content-Type-Options": "nosniff"},
         )

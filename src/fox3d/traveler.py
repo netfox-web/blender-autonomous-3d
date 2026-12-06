@@ -99,12 +99,13 @@ def resolve_traveler_token(pilot: Any, token: str, *, tenant_id: str) -> dict[st
     return scanned
 
 
-def store_traveler(pilot: Any, packet: dict[str, Any]) -> dict[str, Any]:
+def store_traveler(pilot: Any, packet: dict[str, Any], *, asset_id: str | None = None) -> dict[str, Any]:
     html = traveler_html(packet)
     asset = None
     if getattr(pilot, "platform", None) is not None and getattr(pilot.platform, "dam", None) is not None:
         obj = pilot.platform.dam.put(
             tenant_id=packet["tenantId"],
+            asset_id=asset_id,
             kind="traveler",
             name=f"{packet['workOrderId']}.html",
             data=html.encode("utf-8"),

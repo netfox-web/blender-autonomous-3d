@@ -121,3 +121,58 @@ def test_api_rejects_escape_and_accepts_upload(tmp_path: Path) -> None:
     platform.register_node(target_key="mock", name="mock", detected={"blender": True, "cuda": True, "optix": True, "gpuCount": 1, "vramGb": 16, "gpus": [{"gpuIndex": 0, "name": "mock", "vramGb": 16, "freeVramGb": 16}]})
     response = client.post("/api/digital-twins/upload", headers={"X-Tenant-Id": "sonaqueen-home"}, data={"sku": "sku"}, files={"file": ("a.glb", b"glb")})
     assert response.status_code == 200, response.text
+
+
+def test_shared_root_dam_instances_load_persisted_assets_with_tenant_isolation(tmp_path: Path) -> None:
+    dam_root = tmp_path / "dam"
+    dam_a = DAM(dam_root)
+    dam_b = DAM(dam_root)
+    dam_c = DAM(dam_root)
+
+    asset = dam_a.put(tenant_id="owner", kind="traveler", name="wo.html", data=b"traveler-bytes")
+    assert asset.asset_id not in dam_b._index
+    assert asset.asset_id not in dam_c._index
+
+    with pytest.raises(KeyError):
+        dam_c.get(asset.asset_id, tenant_id="other")
+    assert asset.asset_id not in dam_c._index
+
+    loaded = dam_b.get(asset.asset_id, tenant_id="owner")
+    assert loaded == asset
+    assert Path(loaded.path).read_bytes() == b"traveler-bytes"
+    with pytest.raises(PermissionError):
+        dam_b.get(asset.asset_id, tenant_id="other")
+
+
+def test_persisted_dam_lookup_rejects_tampered_or_missing_records(tmp_path: Path) -> None:
+    from dataclasses import asdict
+
+    data_root = tmp_path / "data"
+    writer = Platform(root=data_root, mock_blender=True)
+    reader = Platform(root=data_root, mock_blender=True)
+    client = TestClient(create_app(reader))
+
+    secret = writer.dam.put(tenant_id="owner", kind="test", name="secret.bin", data=b"secret-payload")
+    # Forged store entries under another tenant pointing to owner's file must never be served.
+    writer.dam._store.write("other", secret.asset_id, asdict(secret))
+    assert client.get(f"/api/assets/{secret.asset_id}", headers={"X-Tenant-Id": "other"}).status_code == 404
+    forged = {**asdict(secret), "tenant_id": "other"}
+    writer.dam._store.write("other", secret.asset_id, forged)
+    assert client.get(f"/api/assets/{secret.asset_id}", headers={"X-Tenant-Id": "other"}).status_code == 404
+
+    # Mismatched asset_id or malformed record schema must return 404, never 500.
+    writer.dam._store.write("owner", "wrong-id", asdict(secret))
+    assert client.get("/api/assets/wrong-id", headers={"X-Tenant-Id": "owner"}).status_code == 404
+    writer.dam._store.write("owner", "malformed-id", {"unexpected": "schema"})
+    assert client.get("/api/assets/malformed-id", headers={"X-Tenant-Id": "owner"}).status_code == 404
+
+    # Tampered bytes on disk before reader loads record must be rejected.
+    tampered = writer.dam.put(tenant_id="owner", kind="test", name="tampered.bin", data=b"original")
+    Path(tampered.path).write_bytes(b"modified")
+    assert client.get(f"/api/assets/{tampered.asset_id}", headers={"X-Tenant-Id": "owner"}).status_code == 404
+
+    # Valid asset loads on reader, then returns 404 if the backing file disappears.
+    ok = client.get(f"/api/assets/{secret.asset_id}", headers={"X-Tenant-Id": "owner"})
+    assert ok.status_code == 200 and ok.content == b"secret-payload"
+    Path(secret.path).unlink()
+    assert client.get(f"/api/assets/{secret.asset_id}", headers={"X-Tenant-Id": "owner"}).status_code == 404

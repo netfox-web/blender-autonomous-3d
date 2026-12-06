@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import builtins
 import copy
+import os
+import secrets
 import threading
 import time
 import unicodedata
@@ -430,14 +432,51 @@ class DAM:
     def __init__(self, root: Path) -> None:
         self.root = root
         self.root.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.RLock()
         self._index: dict[str, DamObject] = {}
         self._store = RenderStore(root.parent / "render_core" / "assets")
         for record in self._store.read_all():
-            obj = DamObject(**record)
-            path = Path(obj.path)
-            if (path.resolve().is_relative_to(self.root.resolve()) and path.is_file()
-                    and not path.is_symlink() and sha256_bytes(path.read_bytes()) == obj.sha256):
+            obj = self._load_record(record)
+            if obj is not None:
                 self._index[obj.asset_id] = obj
+
+    def _load_record(self, record: dict[str, Any]) -> DamObject | None:
+        try:
+            obj = DamObject(**record)
+        except TypeError:
+            return None
+        if (
+            not isinstance(obj.asset_id, str)
+            or not isinstance(obj.tenant_id, str)
+            or not isinstance(obj.kind, str)
+            or not isinstance(obj.path, str)
+            or not isinstance(obj.sha256, str)
+            or not isinstance(obj.metadata, dict)
+            or type(obj.version) is not int
+        ):
+            return None
+        try:
+            validate_tenant_id(obj.tenant_id)
+            _validate_path_component(obj.kind)
+            _validate_path_component(obj.asset_id)
+            path = Path(obj.path)
+            root_resolved = self.root.resolve()
+            tenant_dir = root_resolved / obj.tenant_id
+            expected_dir = tenant_dir / obj.kind
+            if path.is_symlink() or tenant_dir.is_symlink() or expected_dir.is_symlink():
+                return None
+            resolved = path.resolve()
+            if (
+                not resolved.is_relative_to(root_resolved)
+                or resolved.parent != expected_dir
+                or not resolved.name.startswith(f"{obj.asset_id}_")
+                or not resolved.is_file()
+                or sha256_bytes(resolved.read_bytes()) != obj.sha256
+            ):
+                return None
+        except (OSError, ValueError):
+            return None
+        return obj
 
     def put(
         self,
@@ -456,12 +495,27 @@ class DAM:
         _validate_path_component(asset_id)
         rel = Path(tenant_id) / kind / f"{asset_id}_{name}"
         dest = self.root / rel
-        if not dest.resolve().is_relative_to(self.root.resolve()):
+        root_resolved = self.root.resolve()
+        tenant_dir = root_resolved / tenant_id
+        expected_dir = tenant_dir / kind
+        if not dest.resolve().is_relative_to(root_resolved) or tenant_dir.is_symlink():
             raise ValueError("DAM path escapes root")
         dest.parent.mkdir(parents=True, exist_ok=True)
-        if not dest.resolve().is_relative_to(self.root.resolve()):
+        if (
+            tenant_dir.is_symlink()
+            or expected_dir.is_symlink()
+            or dest.is_symlink()
+            or dest.resolve().parent != expected_dir
+            or not dest.resolve().is_relative_to(root_resolved)
+        ):
             raise ValueError("DAM path escapes root")
-        dest.write_bytes(data)
+        temp = dest.with_name(f".dam.{secrets.token_hex(8)}.tmp")
+        try:
+            temp.write_bytes(data)
+            os.replace(temp, dest)
+        finally:
+            if temp.exists():
+                temp.unlink(missing_ok=True)
         obj = DamObject(
             asset_id=asset_id,
             tenant_id=tenant_id,
@@ -471,28 +525,41 @@ class DAM:
             metadata=metadata or {},
         )
         self._store.write(tenant_id, asset_id, asdict(obj))
-        self._index[asset_id] = obj
+        with self._lock:
+            self._index[asset_id] = obj
         return obj
 
     def get(self, asset_id: str, *, tenant_id: str) -> DamObject:
         validate_tenant_id(tenant_id)
-        obj = self._index[asset_id]
-        if obj.tenant_id != tenant_id:
-            raise PermissionError("tenant isolation: asset leakage blocked")
-        return obj
+        with self._lock:
+            obj = self._index.get(asset_id)
+            if obj is None:
+                record = self._store.read(tenant_id, asset_id)
+                if record is not None:
+                    loaded = self._load_record(record)
+                    if loaded is not None and loaded.asset_id == asset_id and loaded.tenant_id == tenant_id:
+                        self._index[asset_id] = loaded
+                        obj = loaded
+            if obj is None:
+                raise KeyError(asset_id)
+            if obj.tenant_id != tenant_id:
+                raise PermissionError("tenant isolation: asset leakage blocked")
+            return obj
 
     def get_unchecked(self, asset_id: str) -> DamObject:
-        return self._index[asset_id]
+        with self._lock:
+            return self._index[asset_id]
 
     def list(self, *, tenant_id: str, kind: str | None = None) -> list[DamObject]:
         validate_tenant_id(tenant_id)
         if kind is not None:
             _validate_path_component(kind)
-        return [
-            obj
-            for obj in self._index.values()
-            if obj.tenant_id == tenant_id and (kind is None or obj.kind == kind)
-        ]
+        with self._lock:
+            return [
+                obj
+                for obj in self._index.values()
+                if obj.tenant_id == tenant_id and (kind is None or obj.kind == kind)
+            ]
 
 
 class TenantRegistry:
