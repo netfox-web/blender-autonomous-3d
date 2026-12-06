@@ -7,7 +7,7 @@ from typing import Any
 from fastapi import APIRouter, Body, Header, HTTPException
 
 from fox3d.ids import stable_hash
-from fox3d.infra import DAM, validate_tenant_id
+from fox3d.infra import validate_tenant_id
 from fox3d.storelock import FileLock
 from fox3d.traveler import build_traveler_packet, store_traveler
 
@@ -153,19 +153,10 @@ def pilot_identity_router(provider: Callable[[], Any]) -> APIRouter:
                 try:
                     asset = pilot.platform.dam.get(asset_id, tenant_id=tid)
                 except KeyError:
-                    # Another process may have published since this DAM index loaded.
-                    persisted = DAM(pilot.platform.dam.root)
-                    try:
-                        asset = persisted.get(asset_id, tenant_id=tid)
-                    except KeyError:
-                        asset = None
-                    if asset is not None:
-                        pilot.platform.dam._index[asset_id] = asset
-                    else:
-                        stored = store_traveler(pilot, packet, asset_id=asset_id)
-                        if stored['dam'] is None:
-                            raise HTTPException(503, '無法儲存工單')
-                        asset = pilot.platform.dam.get(asset_id, tenant_id=tid)
+                    stored = store_traveler(pilot, packet, asset_id=asset_id)
+                    if stored['dam'] is None:
+                        raise HTTPException(503, '無法儲存工單')
+                    asset = pilot.platform.dam.get(asset_id, tenant_id=tid)
             except (KeyError, PermissionError):
                 raise HTTPException(404, '找不到工單') from None
         return {'assetId': asset.asset_id, 'sha256': asset.sha256,

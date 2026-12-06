@@ -1,10 +1,15 @@
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
+import multiprocessing
+from pathlib import Path
 from threading import Barrier
+from typing import Any
 
 from fastapi.testclient import TestClient
 
 from fox3d.api import create_app
 from fox3d.identity import OperatorShiftService
+from fox3d.platform import Platform
 
 
 def test_identity_lifecycle_and_concurrency(platform):
@@ -101,3 +106,94 @@ def test_traveler_publication_is_idempotent_and_tenant_scoped(platform):
     wo['releaseHash'] = 'stale'
     assert client.post(url, headers=owner, json={'idempotencyKey': 'same'}).status_code == 409
     assert len(platform.dam.list(tenant_id='tenant-a', kind='traveler')) == 1
+
+
+def _publisher_worker(root: str, wo_id: str, ready: Any, published: Any) -> None:
+    client = TestClient(create_app(Platform(Path(root), mock_blender=True)))
+    ready.wait()
+    res = client.post(
+        f'/api/pilot/work-orders/{wo_id}/traveler/publish',
+        headers={'X-Tenant-Id': 'tenant-a'},
+        json={'idempotencyKey': 'multiprocess-key'},
+    )
+    assert res.status_code == 200
+    published.put(res.json())
+
+
+def _downloader_worker(root: str, ready: Any, published: Any, outcome: Any) -> None:
+    client = TestClient(create_app(Platform(Path(root), mock_blender=True)))
+    ready.wait()
+    data = published.get()
+    foreign = client.get(data['downloadUrl'], headers={'X-Tenant-Id': 'tenant-b'})
+    owner = client.get(data['downloadUrl'], headers={'X-Tenant-Id': 'tenant-a'})
+    foreign_after = client.get(data['downloadUrl'], headers={'X-Tenant-Id': 'tenant-b'})
+    outcome.put(
+        {
+            'foreign_status': foreign.status_code,
+            'owner_status': owner.status_code,
+            'owner_sha256': hashlib.sha256(owner.content).hexdigest(),
+            'expected_sha256': data['sha256'],
+            'foreign_after_status': foreign_after.status_code,
+        }
+    )
+
+
+def test_prestarted_instances_and_processes_share_published_traveler(tmp_path: Path) -> None:
+    seed = Platform(tmp_path, mock_blender=True)
+    product = seed.kd.build_sku(tenant_id='tenant-a', kind='OPEN_SHELF')
+    rel = seed.pilot.open_release(product, tenant_id='tenant-a', family='KD_FURNITURE')
+    wo = seed.pilot.workorders.create(tenant_id='tenant-a', release=rel, quantity=1, actor='ops')
+    wo_id = wo['workOrderId']
+    publish_url = f'/api/pilot/work-orders/{wo_id}/traveler/publish'
+
+    # All instances start before any traveler is published.
+    proc_a = Platform(tmp_path, mock_blender=True)
+    proc_b = Platform(tmp_path, mock_blender=True)
+    proc_c = Platform(tmp_path, mock_blender=True)
+    client_a = TestClient(create_app(proc_a))
+    client_b = TestClient(create_app(proc_b))
+    client_c = TestClient(create_app(proc_c))
+    owner = {'X-Tenant-Id': 'tenant-a'}
+    other = {'X-Tenant-Id': 'tenant-b'}
+
+    res = client_a.post(publish_url, headers=owner, json={'idempotencyKey': 'shared-instance'})
+    assert res.status_code == 200
+    data = res.json()
+    assert data['assetId'] not in proc_b.dam._index
+    assert data['assetId'] not in proc_c.dam._index
+
+    # Foreign tenant hits cold-index instance B before owner ever downloads from B.
+    assert client_b.get(data['downloadUrl'], headers=other).status_code == 404
+    assert data['assetId'] not in proc_b.dam._index
+
+    download = client_b.get(data['downloadUrl'], headers=owner)
+    assert download.status_code == 200
+    assert hashlib.sha256(download.content).hexdigest() == data['sha256']
+    assert download.headers['cache-control'] == 'private, no-store'
+    assert client_b.get(data['downloadUrl'], headers=other).status_code == 404
+
+    # Idempotent retry routed to pre-started instance C reuses persisted DAM asset without regenerating.
+    c_wo = proc_c.pilot.workorders.get(wo_id)
+    first_op = c_wo['traveler']['steps'][0]['operation']
+    c_wo['ops'] = [{'operation': first_op, 'status': 'COMPLETED', 'opId': 'op-1'}]
+    assert client_c.post(publish_url, headers=owner, json={'idempotencyKey': 'shared-instance'}).json() == data
+    assert hashlib.sha256(client_c.get(data['downloadUrl'], headers=owner).content).hexdigest() == data['sha256']
+
+    # Real OS subprocess verification: process A and process B both start before publication.
+    ctx = multiprocessing.get_context('spawn')
+    ready = ctx.Barrier(2)
+    published = ctx.Queue()
+    outcome = ctx.Queue()
+    publisher = ctx.Process(target=_publisher_worker, args=(str(tmp_path), wo_id, ready, published))
+    downloader = ctx.Process(target=_downloader_worker, args=(str(tmp_path), ready, published, outcome))
+    publisher.start()
+    downloader.start()
+    publisher.join()
+    downloader.join()
+    assert publisher.exitcode == 0
+    assert downloader.exitcode == 0
+    result = outcome.get()
+    assert result['foreign_status'] == 404
+    assert result['owner_status'] == 200
+    assert result['owner_sha256'] == result['expected_sha256']
+    assert result['foreign_after_status'] == 404
