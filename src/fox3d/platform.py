@@ -137,7 +137,7 @@ class Platform:
         self.artwork = ArtworkFactory(self)
         from fox3d.lifestyle_fixture_api import LifestyleStore
 
-        self.lifestyle_store = LifestyleStore(self.root)
+        self.lifestyle_store = LifestyleStore(self.root, self)
         self.product_truth = ProductTruthFactory(self)
         self.generative = GenerativeRenderGateway(self)
         self.pilot = PilotOps(self)

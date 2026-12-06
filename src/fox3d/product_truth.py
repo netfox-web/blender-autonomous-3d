@@ -852,6 +852,11 @@ def validate_product_truth_render_pack(
         if plat and hasattr(plat, "dam"):
             dam_obj = getattr(plat.dam, "_index", {}).get(dam_ref)
             if not dam_obj:
+                try:
+                    dam_obj = plat.dam.get(str(dam_ref), tenant_id=str(pack.get("tenantId") or ""))
+                except (KeyError, PermissionError, ValueError):
+                    pass
+            if not dam_obj:
                 failures.append(f"view_dam_asset_missing_{name}")
             else:
                 dam_meta = _as_dict(dam_obj.metadata)
