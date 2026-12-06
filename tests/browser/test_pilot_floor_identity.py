@@ -136,3 +136,70 @@ def test_refresh_failure_preserves_existing_identity_list(admin_page, admin_serv
     page.locator('#pf-refresh').click()
     expect(panel.get_by_role('status')).to_contain_text('載入失敗')
     expect(panel.locator('div > p').filter(has_text='Preserved Operator')).to_have_count(1)
+
+
+def test_offline_identity_actions_and_traveler(admin_page, admin_server):
+    page = admin_page
+    requests = []
+    def api(route):
+        req = route.request
+        if req.method == 'POST':
+            requests.append((req.url, req.post_data_json))
+            if req.url.endswith('/publish'):
+                route.fulfill(status=409, json={'detail': 'BLOCKED'})
+            else:
+                route.fulfill(json={'status': 'OPEN'})
+        elif req.url.endswith('/operators'):
+            route.fulfill(json={'items': [{'displayName': '<img src=x onerror=alert(1)>', 'operatorId': 'op1', 'enabled': True}]})
+        elif req.url.endswith('/shifts'):
+            route.fulfill(json={'items': [{'operatorId': 'op1', 'stationId': 's1', 'status': 'OPEN', 'shiftId': 'sh1'}]})
+        else:
+            route.fulfill(json={'valid': False, 'stale': True, 'operations': []})
+    page.route('**/api/pilot/operator/**', api)
+    page.route('**/api/pilot/work-orders/**/traveler**', api)
+    page.goto(admin_server['base_url'] + '/admin/pilot-floor')
+    panel = page.locator('#panel-operator')
+    expect(panel).to_contain_text('<img src=x onerror=alert(1)>')
+    assert panel.locator('img').count() == 0
+    panel.get_by_placeholder('站點編號').fill('s1')
+    dialog = panel.locator('dialog')
+    for label in ('開班', '收班', '停用'):
+        panel.get_by_role('button', name=label, exact=True).first.click()
+        expect(dialog).to_be_visible()
+        expect(panel.get_by_placeholder('站點編號')).to_be_disabled()
+        dialog.get_by_role('button', name='確認').click()
+        expect(dialog).not_to_be_visible()
+    assert len(requests) == 3
+    panel.get_by_placeholder('工單編號').fill('wo1')
+    panel.get_by_role('button', name='查詢工單步驟').click()
+    expect(panel).to_contain_text('工單資訊已過期或無效')
+    panel.get_by_role('button', name='發佈工單').click()
+    dialog.get_by_role('button', name='確認').click()
+    expect(panel.get_by_role('status')).to_contain_text('操作失敗')
+    expect(panel).not_to_contain_text('已發佈')
+
+
+def test_publish_retry_and_download(admin_page, admin_server):
+    page = admin_page
+    keys = []
+    def publish(route):
+        keys.append(route.request.post_data_json['idempotencyKey'])
+        if len(keys) == 1:
+            route.abort()
+        else:
+            route.fulfill(json={'assetId': 'asset1', 'sha256': 'abc', 'downloadUrl': '/api/assets/asset1'})
+    page.route('**/api/pilot/work-orders/**/traveler/publish', publish)
+    page.route('**/api/assets/asset1', lambda route: route.fulfill(body='traveler'))
+    page.goto(admin_server['base_url'] + '/admin/pilot-floor')
+    panel = page.locator('#panel-operator')
+    panel.get_by_placeholder('工單編號').fill('wo1')
+    panel.get_by_role('button', name='發佈工單').click()
+    dialog = panel.locator('dialog')
+    dialog.get_by_role('button', name='確認').click()
+    expect(panel.get_by_role('status')).to_contain_text('操作失敗')
+    dialog.get_by_role('button', name='確認').click()
+    expect(panel).to_contain_text('已發佈，SHA-256：abc')
+    assert keys[0] == keys[1]
+    with page.expect_request('**/api/assets/asset1') as sent:
+        panel.get_by_text('下載工單').click()
+    assert sent.value.headers['x-tenant-id'] == page.locator('#pf-tenant').input_value().strip()

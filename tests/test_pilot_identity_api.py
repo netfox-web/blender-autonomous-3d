@@ -63,3 +63,41 @@ def test_validation_and_traveler(platform):
     wo['releaseHash'] = 'different'
     packet = client.get(path, headers=h).json()
     assert packet['stale'] and not packet['valid']
+
+
+def test_traveler_publication_is_idempotent_and_tenant_scoped(platform):
+    client = TestClient(create_app(platform))
+    owner = {'X-Tenant-Id': 'tenant-a'}
+    other = {'X-Tenant-Id': 'tenant-b'}
+    product = platform.kd.build_sku(tenant_id='tenant-a', kind='OPEN_SHELF')
+    rel = platform.pilot.open_release(product, tenant_id='tenant-a', family='KD_FURNITURE')
+    wo = platform.pilot.workorders.create(tenant_id='tenant-a', release=rel, quantity=1, actor='ops')
+    url = '/api/pilot/work-orders/' + wo['workOrderId'] + '/traveler/publish'
+    for body in (None, {}, {'idempotencyKey': ''}, {'idempotencyKey': None}, {'idempotencyKey': 'x' * 201}):
+        assert client.post(url, headers=owner, json=body).status_code == 422
+    assert client.post(url, headers=other, json={'idempotencyKey': 'same'}).status_code == 404
+    barrier = Barrier(4)
+    def publish(_):
+        barrier.wait()
+        return client.post(url, headers=owner, json={'idempotencyKey': 'same'})
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        results = list(pool.map(publish, range(4)))
+    assert all(r.status_code == 200 for r in results)
+    data = results[0].json()
+    assert all(r.json() == data for r in results)
+    assets = platform.dam.list(tenant_id='tenant-a', kind='traveler')
+    assert len(assets) == 1 and assets[0].asset_id == data['assetId']
+    download = client.get(data['downloadUrl'], headers=owner)
+    import hashlib
+    assert download.status_code == 200
+    assert hashlib.sha256(download.content).hexdigest() == data['sha256']
+    assert client.get(data['downloadUrl'], headers=other).status_code == 404
+    # Simulate a second worker whose in-memory DAM index predates publication.
+    platform.dam._index.pop(data['assetId'])
+    assert client.post(url, headers=owner, json={'idempotencyKey': 'same'}).json() == data
+    wo['state'] = 'BLOCKED'
+    assert client.post(url, headers=owner, json={'idempotencyKey': 'new'}).status_code == 409
+    wo['state'] = 'OPEN'
+    wo['releaseHash'] = 'stale'
+    assert client.post(url, headers=owner, json={'idempotencyKey': 'same'}).status_code == 409
+    assert len(platform.dam.list(tenant_id='tenant-a', kind='traveler')) == 1
