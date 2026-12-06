@@ -28,7 +28,7 @@
     if (!response.ok) throw new Error(`請求失敗 (${response.status})`);
     return response.json();
   };
-  const confirmAction = (button, description, path, body) => {
+  const confirmAction = (button, description, path, body, onSuccess) => {
     const tid = committedTenant; const snapshot = JSON.stringify(body);
     const controls = [...section.querySelectorAll('input, button'), tenant];
     controls.forEach(c => { c.disabled = true; }); yes.disabled = no.disabled = false;
@@ -42,12 +42,13 @@
     yes.onclick = async () => {
       pending = true; yes.disabled = no.disabled = true;
       try {
-        await request(path, {method: 'POST', body: snapshot}, tid);
+        const result = await request(path, {method: 'POST', body: snapshot}, tid);
         if (body.idempotencyKey) {
           const {idempotencyKey, ...values} = body;
           attempts.delete(JSON.stringify([tid, path, ...Object.values(values)]));
         }
         dialog.close(); status.textContent = '已儲存'; await refresh();
+        if (onSuccess) onSuccess(result, tid);
       } catch (err) { status.textContent = `操作失敗：${err.message}`; pending = false; yes.disabled = no.disabled = false; }
     };
     dialog.showModal();
@@ -71,12 +72,38 @@
     } catch (err) { if (current === generation) steps.textContent = `查詢失敗：${err.message}`; }
     finally { b.disabled = false; }
   }));
-  section.append(steps); root.append(section);
+  const publication = el('div');
+  section.append(button('發佈工單', b => {
+    const id = wo.value;
+    const path = `/api/pilot/work-orders/${encodeURIComponent(id)}/traveler/publish`;
+    publication.replaceChildren();
+    confirmAction(b, `發佈工單 ${id}`, path, {idempotencyKey: key(path)}, (data, tid) => {
+      if (tid !== committedTenant) return;
+      if (!data.assetId || !data.sha256 || data.downloadUrl !== '/api/assets/' + data.assetId) {
+        status.textContent = '發佈失敗：回應格式錯誤'; return;
+      }
+      publication.append(el('p', `已發佈，SHA-256：${data.sha256}`));
+      const download = el('a', '下載工單'); download.href = '#';
+      download.onclick = async event => {
+        event.preventDefault(); download.removeAttribute('href');
+        try {
+          const response = await fetch(data.downloadUrl, {headers: {'X-Tenant-Id': tid}});
+          if (!response.ok) throw new Error(`請求失敗 (${response.status})`);
+          const url = URL.createObjectURL(await response.blob());
+          const link = el('a'); link.href = url; link.download = 'traveler.html'; link.click();
+          setTimeout(() => URL.revokeObjectURL(url), 0);
+        } catch (err) { status.textContent = `下載失敗：${err.message}`; }
+        finally { download.href = '#'; }
+      };
+      publication.append(download);
+    });
+  }));
+  section.append(steps, publication); root.append(section);
   let generation = 0;
   async function refresh() {
     const current = ++generation;
     const tid = committedTenant;
-    steps.replaceChildren();
+    steps.replaceChildren(); publication.replaceChildren();
     try {
       const [ops, sessions] = await Promise.all([request('/api/pilot/operator/operators', {}, tid), request('/api/pilot/operator/shifts', {}, tid)]);
       if (current !== generation) return;

@@ -7,8 +7,9 @@ from typing import Any
 from fastapi import APIRouter, Body, Header, HTTPException
 
 from fox3d.ids import stable_hash
-from fox3d.infra import validate_tenant_id
-from fox3d.traveler import build_traveler_packet
+from fox3d.infra import DAM, validate_tenant_id
+from fox3d.storelock import FileLock
+from fox3d.traveler import build_traveler_packet, store_traveler
 
 
 def _tenant(value: str | None) -> str:
@@ -135,5 +136,39 @@ def pilot_identity_router(provider: Callable[[], Any]) -> APIRouter:
             return build_traveler_packet(provider().pilot, tenant_id=tid, work_order_id=work_order_id)
         except (KeyError, PermissionError):
             raise HTTPException(404, '找不到工單') from None
+
+    @router.post('/api/pilot/work-orders/{work_order_id}/traveler/publish')
+    def publish_traveler(work_order_id: str, payload: Any = Body(default=None),
+                         x_tenant_id: str | None = Header(default=None)) -> dict[str, Any]:
+        tid = _tenant(x_tenant_id)
+        key = _text(_body(payload), 'idempotencyKey')
+        pilot = provider().pilot
+        asset_id = 'traveler-' + stable_hash([tid, work_order_id, key])
+        # Serialize across both threads and processes sharing the DAM root.
+        with pilot.identity._lock, FileLock(pilot.platform.root / "traveler-publish.lock"):
+            try:
+                packet = build_traveler_packet(pilot, tenant_id=tid, work_order_id=work_order_id)
+                if not packet['valid'] or packet['state'] == 'BLOCKED':
+                    raise HTTPException(409, '工單已過期或遭封鎖')
+                try:
+                    asset = pilot.platform.dam.get(asset_id, tenant_id=tid)
+                except KeyError:
+                    # Another process may have published since this DAM index loaded.
+                    persisted = DAM(pilot.platform.dam.root)
+                    try:
+                        asset = persisted.get(asset_id, tenant_id=tid)
+                    except KeyError:
+                        asset = None
+                    if asset is not None:
+                        pilot.platform.dam._index[asset_id] = asset
+                    else:
+                        stored = store_traveler(pilot, packet, asset_id=asset_id)
+                        if stored['dam'] is None:
+                            raise HTTPException(503, '無法儲存工單')
+                        asset = pilot.platform.dam.get(asset_id, tenant_id=tid)
+            except (KeyError, PermissionError):
+                raise HTTPException(404, '找不到工單') from None
+        return {'assetId': asset.asset_id, 'sha256': asset.sha256,
+                'downloadUrl': '/api/assets/' + asset.asset_id}
 
     return router
