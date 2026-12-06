@@ -2,11 +2,14 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from types import SimpleNamespace
 from typing import Any
 
 from fastapi import APIRouter, Body, Header, HTTPException
 
 from fox3d.ids import stable_hash
+from fox3d.mfg_release import ManufacturingReleaseService
+from fox3d.workorder import WorkOrderService
 from fox3d.infra import validate_tenant_id
 from fox3d.storelock import FileLock
 from fox3d.traveler import build_traveler_packet, store_traveler
@@ -147,8 +150,14 @@ def pilot_identity_router(provider: Callable[[], Any]) -> APIRouter:
         # Serialize across both threads and processes sharing the DAM root.
         with pilot.identity._lock, FileLock(pilot.platform.root / "traveler-publish.lock"):
             try:
-                packet = build_traveler_packet(pilot, tenant_id=tid, work_order_id=work_order_id)
-                if not packet['valid'] or packet['state'] == 'BLOCKED':
+                # Read independent snapshots: reloading the shared services would discard
+                # unrelated in-memory changes in this worker.
+                current = SimpleNamespace(
+                    workorders=WorkOrderService(root=pilot.workorders.root),
+                    releases=ManufacturingReleaseService(root=pilot.releases.root),
+                )
+                packet = build_traveler_packet(current, tenant_id=tid, work_order_id=work_order_id)
+                if not packet['valid'] or packet['state'] in {'BLOCKED', 'CANCELLED', 'REJECTED'}:
                     raise HTTPException(409, '工單已過期或遭封鎖')
                 try:
                     asset = pilot.platform.dam.get(asset_id, tenant_id=tid)

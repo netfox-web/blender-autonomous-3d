@@ -101,9 +101,11 @@ def test_traveler_publication_is_idempotent_and_tenant_scoped(platform):
     platform.dam._index.pop(data['assetId'])
     assert client.post(url, headers=owner, json={'idempotencyKey': 'same'}).json() == data
     wo['state'] = 'BLOCKED'
+    platform.pilot.workorders.persist()
     assert client.post(url, headers=owner, json={'idempotencyKey': 'new'}).status_code == 409
     wo['state'] = 'OPEN'
     wo['releaseHash'] = 'stale'
+    platform.pilot.workorders.persist()
     assert client.post(url, headers=owner, json={'idempotencyKey': 'same'}).status_code == 409
     assert len(platform.dam.list(tenant_id='tenant-a', kind='traveler')) == 1
 
@@ -197,3 +199,32 @@ def test_prestarted_instances_and_processes_share_published_traveler(tmp_path: P
     assert result['owner_status'] == 200
     assert result['owner_sha256'] == result['expected_sha256']
     assert result['foreign_after_status'] == 404
+
+
+def test_prestarted_worker_reads_current_sources_before_publication(tmp_path: Path) -> None:
+    seed = Platform(tmp_path, mock_blender=True)
+    product = seed.kd.build_sku(tenant_id='tenant-a', kind='OPEN_SHELF')
+    rel = seed.pilot.open_release(product, tenant_id='tenant-a', family='KD_FURNITURE')
+    wo = seed.pilot.workorders.create(tenant_id='tenant-a', release=rel, quantity=1, actor='ops')
+    worker = Platform(tmp_path, mock_blender=True)
+    client = TestClient(create_app(worker))
+    url = f"/api/pilot/work-orders/{wo['workOrderId']}/traveler/publish"
+    owner = {'X-Tenant-Id': 'tenant-a'}
+    body = {'idempotencyKey': 'current'}
+
+    # The worker was started before the other instance persisted invalidation.
+    seed.pilot.releases.releases[rel['releaseId']]['stale'] = True
+    seed.pilot.releases.persist()
+    assert client.post(url, headers=owner, json=body).status_code == 409
+    seed.pilot.releases.releases[rel['releaseId']]['stale'] = False
+    seed.pilot.releases.cancel(rel['releaseId'], actor='ops')
+    assert client.post(url, headers=owner, json=body).status_code == 409
+    assert client.post(url, headers={'X-Tenant-Id': 'tenant-b'}, json=body).status_code == 404
+    assert not seed.dam.list(tenant_id='tenant-a', kind='traveler')
+
+    # A fresh release and a cancelled work order exercise the other source.
+    seed.pilot.releases.releases[rel['releaseId']]['status'] = 'RELEASED_FOR_MANUAL_EXECUTION'
+    seed.pilot.releases.persist()
+    seed.pilot.workorders.cancel(wo['workOrderId'], actor='ops')
+    assert client.post(url, headers=owner, json=body).status_code == 409
+    assert not seed.dam.list(tenant_id='tenant-a', kind='traveler')
