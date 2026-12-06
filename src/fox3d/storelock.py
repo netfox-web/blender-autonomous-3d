@@ -5,7 +5,12 @@ Not a database. Compatible with GitHub Actions Windows and Linux.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+import os
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import IO
@@ -133,3 +138,48 @@ class FileLock:
 
     def __exit__(self, exc_type, exc, tb) -> None:
         self.release()
+
+
+@dataclass
+class _ProcessLockEntry:
+    thread_lock: threading.RLock = field(default_factory=threading.RLock)
+    depth: int = 0
+    users: int = 0
+    file_lock: FileLock | None = None
+
+
+_PROCESS_LOCK_GUARD = threading.Lock()
+_PROCESS_LOCK_ENTRIES: dict[Path, _ProcessLockEntry] = {}
+
+
+@contextmanager
+def process_lock(path: Path, timeout: float = 30.0) -> Iterator[None]:
+    """Re-entrant cross-thread and cross-process lock backed by FileLock."""
+    key = Path(os.path.realpath(path))
+    with _PROCESS_LOCK_GUARD:
+        entry = _PROCESS_LOCK_ENTRIES.get(key)
+        if entry is None:
+            entry = _ProcessLockEntry()
+            _PROCESS_LOCK_ENTRIES[key] = entry
+        entry.users += 1
+    try:
+        with entry.thread_lock:
+            if entry.depth == 0:
+                flock = FileLock(key, timeout=timeout)
+                flock.acquire()
+                entry.file_lock = flock
+            entry.depth += 1
+            try:
+                yield
+            finally:
+                entry.depth -= 1
+                if entry.depth == 0:
+                    held = entry.file_lock
+                    entry.file_lock = None
+                    if held is not None:
+                        held.release()
+    finally:
+        with _PROCESS_LOCK_GUARD:
+            entry.users -= 1
+            if entry.users == 0 and _PROCESS_LOCK_ENTRIES.get(key) is entry:
+                _PROCESS_LOCK_ENTRIES.pop(key, None)
