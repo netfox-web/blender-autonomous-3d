@@ -2,14 +2,20 @@ from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import multiprocessing
 from pathlib import Path
-from threading import Barrier
+from threading import Barrier, Event
 from typing import Any
+from unittest.mock import patch
 
 from fastapi.testclient import TestClient
+import pytest
 
 from fox3d.api import create_app
 from fox3d.identity import OperatorShiftService
+import fox3d.pilot_identity_api as pilot_identity_api
+from fox3d.mfg_release import product_snapshot
 from fox3d.platform import Platform
+from fox3d.storelock import FileLock
+from fox3d.traveler import store_traveler as real_store_traveler
 
 
 def test_identity_lifecycle_and_concurrency(platform):
@@ -228,3 +234,322 @@ def test_prestarted_worker_reads_current_sources_before_publication(tmp_path: Pa
     seed.pilot.workorders.cancel(wo['workOrderId'], actor='ops')
     assert client.post(url, headers=owner, json=body).status_code == 409
     assert not seed.dam.list(tenant_id='tenant-a', kind='traveler')
+
+
+def _setup_publish_fixture(tmp_path: Path) -> tuple[Platform, dict[str, Any], dict[str, Any], dict[str, Any]]:
+    seed = Platform(tmp_path, mock_blender=True)
+    product = seed.kd.build_sku(tenant_id='tenant-a', kind='OPEN_SHELF')
+    rel = seed.pilot.open_release(product, tenant_id='tenant-a', family='KD_FURNITURE')
+    wo = seed.pilot.workorders.create(tenant_id='tenant-a', release=rel, quantity=1, actor='ops')
+    return seed, product, rel, wo
+
+
+@pytest.mark.parametrize(
+    'invalidation_kind',
+    ['workorder_cancel', 'workorder_reject', 'release_cancel', 'release_refresh_stale', 'release_supersede'],
+)
+def test_publish_holds_source_locks_across_read_validate_and_store(
+    tmp_path: Path, invalidation_kind: str
+) -> None:
+    seed, product, rel, wo = _setup_publish_fixture(tmp_path)
+    wo_id = wo['workOrderId']
+    worker = Platform(tmp_path, mock_blender=True)
+    worker_client = TestClient(create_app(worker))
+    seed_client = TestClient(create_app(seed))
+    publish_url = f'/api/pilot/work-orders/{wo_id}/traveler/publish'
+    owner = {'X-Tenant-Id': 'tenant-a'}
+    other = {'X-Tenant-Id': 'tenant-b'}
+
+    entered_store = Event()
+    allow_store = Event()
+    invalidator_started = Event()
+    invalidation_done = Event()
+    timeline: list[str] = []
+
+    def gated_store(pilot: Any, packet: dict[str, Any], *, asset_id: str | None = None) -> dict[str, Any]:
+        timeline.append('before_store')
+        entered_store.set()
+        assert allow_store.wait(timeout=15)
+        res = real_store_traveler(pilot, packet, asset_id=asset_id)
+        timeline.append('after_store')
+        return res
+
+    def run_publish() -> Any:
+        return worker_client.post(publish_url, headers=owner, json={'idempotencyKey': 'lock-span'})
+
+    def run_invalidation() -> None:
+        invalidator_started.set()
+        if invalidation_kind == 'workorder_cancel':
+            seed.pilot.workorders.cancel(wo_id, actor='ops')
+        elif invalidation_kind == 'workorder_reject':
+            res = seed_client.post(
+                f'/api/pilot/workorders/{wo_id}/reject',
+                headers=owner,
+                json={'reason': 'defect'},
+            )
+            assert res.status_code == 200
+        elif invalidation_kind == 'release_cancel':
+            seed.pilot.releases.cancel(rel['releaseId'], actor='ops')
+        elif invalidation_kind == 'release_refresh_stale':
+            stale_snap = {**rel['snapshot'], 'engineeringHash': 'changed-engineering-hash'}
+            seed.pilot.releases.refresh_stale(rel['releaseId'], stale_snap)
+        else:
+            new_snap = product_snapshot({**product, 'engineeringHash': 'superseded-hash'}, family='KD_FURNITURE')
+            seed.pilot.releases.supersede(rel['releaseId'], new_snap, actor='ops', tenant_id='tenant-a')
+        timeline.append('invalidation_done')
+        invalidation_done.set()
+
+    with patch.object(pilot_identity_api, 'store_traveler', side_effect=gated_store):
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            pub_fut = pool.submit(run_publish)
+            assert entered_store.wait(timeout=15)
+            # Both source locks must stay held until store_traveler finishes.
+            assert not FileLock(tmp_path / 'workorders' / 'workorders.lock').try_acquire()
+            assert not FileLock(tmp_path / 'releases' / 'releases.lock').try_acquire()
+
+            inv_fut = pool.submit(run_invalidation)
+            assert invalidator_started.wait(timeout=15)
+            assert not invalidation_done.wait(timeout=0.05)
+
+            allow_store.set()
+            pub_res = pub_fut.result(timeout=15)
+            inv_fut.result(timeout=15)
+
+    assert pub_res.status_code == 200
+    assert timeline == ['before_store', 'after_store', 'invalidation_done']
+    data = pub_res.json()
+    assert worker_client.post(publish_url, headers=owner, json={'idempotencyKey': 'after'}).status_code == 409
+    assert worker_client.post(publish_url, headers=owner, json={'idempotencyKey': 'lock-span'}).status_code == 409
+    assert worker_client.post(publish_url, headers=other, json={'idempotencyKey': 'after'}).status_code == 404
+    assert worker_client.get(data['downloadUrl'], headers=other).status_code == 404
+
+
+@pytest.mark.parametrize('invalidation_kind', ['workorder_cancel', 'release_cancel'])
+def test_invalidation_in_progress_blocks_publish_before_persist(
+    tmp_path: Path, invalidation_kind: str
+) -> None:
+    seed, _, rel, wo = _setup_publish_fixture(tmp_path)
+    wo_id = wo['workOrderId']
+    worker = Platform(tmp_path, mock_blender=True)
+    worker_client = TestClient(create_app(worker))
+    publish_url = f'/api/pilot/work-orders/{wo_id}/traveler/publish'
+    owner = {'X-Tenant-Id': 'tenant-a'}
+
+    cancel_before_persist = Event()
+    publish_started = Event()
+
+    if invalidation_kind == 'workorder_cancel':
+        target_svc: Any = seed.pilot.workorders
+    else:
+        target_svc = seed.pilot.releases
+    real_persist = target_svc.persist
+    gated = False
+
+    def gated_persist() -> None:
+        nonlocal gated
+        if not gated:
+            gated = True
+            cancel_before_persist.set()
+            assert publish_started.wait(timeout=15)
+        real_persist()
+
+    def run_cancel() -> None:
+        if invalidation_kind == 'workorder_cancel':
+            seed.pilot.workorders.cancel(wo_id, actor='ops')
+        else:
+            seed.pilot.releases.cancel(rel['releaseId'], actor='ops')
+
+    def run_publish() -> Any:
+        publish_started.set()
+        return worker_client.post(publish_url, headers=owner, json={'idempotencyKey': 'during-cancel'})
+
+    with patch.object(target_svc, 'persist', side_effect=gated_persist):
+        with ThreadPoolExecutor(max_workers=2) as pool:
+            cancel_fut = pool.submit(run_cancel)
+            assert cancel_before_persist.wait(timeout=15)
+            pub_fut = pool.submit(run_publish)
+            cancel_fut.result(timeout=15)
+            pub_res = pub_fut.result(timeout=15)
+
+    assert pub_res.status_code == 409
+    assert not seed.dam.list(tenant_id='tenant-a', kind='traveler')
+    assert not worker.dam.list(tenant_id='tenant-a', kind='traveler')
+
+
+def _interleaved_publisher_worker(
+    root: str,
+    wo_id: str,
+    entered_store: Any,
+    allow_store: Any,
+    events: Any,
+) -> None:
+    client = TestClient(create_app(Platform(Path(root), mock_blender=True)))
+
+    def gated_store(pilot: Any, packet: dict[str, Any], *, asset_id: str | None = None) -> dict[str, Any]:
+        entered_store.set()
+        assert allow_store.wait(timeout=15)
+        res = real_store_traveler(pilot, packet, asset_id=asset_id)
+        events.put(('store_done', None, None))
+        return res
+
+    with patch.object(pilot_identity_api, 'store_traveler', side_effect=gated_store):
+        res = client.post(
+            f'/api/pilot/work-orders/{wo_id}/traveler/publish',
+            headers={'X-Tenant-Id': 'tenant-a'},
+            json={'idempotencyKey': 'subproc-interleave'},
+        )
+    events.put(('publish_done', res.status_code, res.json()))
+
+
+def _interleaved_invalidator_worker(
+    root: str,
+    kind: str,
+    target_id: str,
+    entered_store: Any,
+    cancel_started: Any,
+    events: Any,
+) -> None:
+    plat = Platform(Path(root), mock_blender=True)
+    assert entered_store.wait(timeout=15)
+    cancel_started.set()
+    if kind == 'workorder_cancel':
+        plat.pilot.workorders.cancel(target_id, actor='ops')
+    else:
+        plat.pilot.releases.cancel(target_id, actor='ops')
+    events.put(('invalidation_done', None, None))
+
+
+@pytest.mark.parametrize('invalidation_kind', ['workorder_cancel', 'release_cancel'])
+def test_subprocess_publish_and_invalidation_interleaving_barrier(
+    tmp_path: Path, invalidation_kind: str
+) -> None:
+    _, _, rel, wo = _setup_publish_fixture(tmp_path)
+    wo_id = wo['workOrderId']
+    target_id = wo_id if invalidation_kind == 'workorder_cancel' else rel['releaseId']
+
+    ctx = multiprocessing.get_context('spawn')
+    entered_store = ctx.Event()
+    allow_store = ctx.Event()
+    cancel_started = ctx.Event()
+    events = ctx.Queue()
+
+    pub = ctx.Process(
+        target=_interleaved_publisher_worker,
+        args=(str(tmp_path), wo_id, entered_store, allow_store, events),
+    )
+    inv = ctx.Process(
+        target=_interleaved_invalidator_worker,
+        args=(str(tmp_path), invalidation_kind, target_id, entered_store, cancel_started, events),
+    )
+    pub.start()
+    inv.start()
+    try:
+        assert entered_store.wait(timeout=15)
+        assert cancel_started.wait(timeout=15)
+        assert not FileLock(tmp_path / 'workorders' / 'workorders.lock').try_acquire()
+        assert not FileLock(tmp_path / 'releases' / 'releases.lock').try_acquire()
+        assert events.empty()
+        allow_store.set()
+        pub.join(timeout=15)
+        inv.join(timeout=15)
+    finally:
+        allow_store.set()
+        if pub.is_alive():
+            pub.terminate()
+        if inv.is_alive():
+            inv.terminate()
+
+    assert pub.exitcode == 0
+    assert inv.exitcode == 0
+
+    observed = [events.get(timeout=5) for _ in range(3)]
+    names = [row[0] for row in observed]
+    assert names.index('store_done') < names.index('invalidation_done')
+    pub_row = next(row for row in observed if row[0] == 'publish_done')
+    assert pub_row[1] == 200
+    data = pub_row[2]
+
+    verifier = TestClient(create_app(Platform(tmp_path, mock_blender=True)))
+    owner = {'X-Tenant-Id': 'tenant-a'}
+    other = {'X-Tenant-Id': 'tenant-b'}
+    dl = verifier.get(data['downloadUrl'], headers=owner)
+    assert dl.status_code == 200
+    assert hashlib.sha256(dl.content).hexdigest() == data['sha256']
+    assert verifier.get(data['downloadUrl'], headers=other).status_code == 404
+    assert verifier.post(
+        f'/api/pilot/work-orders/{wo_id}/traveler/publish',
+        headers=owner,
+        json={'idempotencyKey': 'after-subproc'},
+    ).status_code == 409
+    assert verifier.post(
+        f'/api/pilot/work-orders/{wo_id}/traveler/publish',
+        headers=owner,
+        json={'idempotencyKey': 'subproc-interleave'},
+    ).status_code == 409
+
+
+def _barrier_publisher_worker(root: str, wo_id: str, ready: Any, outcome: Any) -> None:
+    client = TestClient(create_app(Platform(Path(root), mock_blender=True)))
+    ready.wait(timeout=15)
+    res = client.post(
+        f'/api/pilot/work-orders/{wo_id}/traveler/publish',
+        headers={'X-Tenant-Id': 'tenant-a'},
+        json={'idempotencyKey': 'barrier-race'},
+    )
+    outcome.put((res.status_code, res.json()))
+
+
+def _barrier_invalidator_worker(root: str, kind: str, target_id: str, ready: Any) -> None:
+    plat = Platform(Path(root), mock_blender=True)
+    ready.wait(timeout=15)
+    if kind == 'workorder_cancel':
+        plat.pilot.workorders.cancel(target_id, actor='ops')
+    else:
+        plat.pilot.releases.cancel(target_id, actor='ops')
+
+
+@pytest.mark.parametrize('invalidation_kind', ['workorder_cancel', 'release_cancel'])
+def test_subprocess_barrier_race_never_publishes_after_invalidation(
+    tmp_path: Path, invalidation_kind: str
+) -> None:
+    _, _, rel, wo = _setup_publish_fixture(tmp_path)
+    wo_id = wo['workOrderId']
+    target_id = wo_id if invalidation_kind == 'workorder_cancel' else rel['releaseId']
+
+    ctx = multiprocessing.get_context('spawn')
+    ready = ctx.Barrier(2)
+    outcome = ctx.Queue()
+    pub = ctx.Process(target=_barrier_publisher_worker, args=(str(tmp_path), wo_id, ready, outcome))
+    inv = ctx.Process(target=_barrier_invalidator_worker, args=(str(tmp_path), invalidation_kind, target_id, ready))
+    pub.start()
+    inv.start()
+    pub.join(timeout=15)
+    inv.join(timeout=15)
+    assert pub.exitcode == 0
+    assert inv.exitcode == 0
+
+    status, payload = outcome.get(timeout=5)
+    assert status in {200, 409}
+
+    fresh = Platform(tmp_path, mock_blender=True)
+    client = TestClient(create_app(fresh))
+    owner = {'X-Tenant-Id': 'tenant-a'}
+    other = {'X-Tenant-Id': 'tenant-b'}
+    if status == 409:
+        assert not fresh.dam.list(tenant_id='tenant-a', kind='traveler')
+    else:
+        dl = client.get(payload['downloadUrl'], headers=owner)
+        assert dl.status_code == 200
+        assert hashlib.sha256(dl.content).hexdigest() == payload['sha256']
+        assert client.get(payload['downloadUrl'], headers=other).status_code == 404
+
+    assert client.post(
+        f'/api/pilot/work-orders/{wo_id}/traveler/publish',
+        headers=owner,
+        json={'idempotencyKey': 'barrier-race'},
+    ).status_code == 409
+    assert client.post(
+        f'/api/pilot/work-orders/{wo_id}/traveler/publish',
+        headers=owner,
+        json={'idempotencyKey': 'post-barrier'},
+    ).status_code == 409
