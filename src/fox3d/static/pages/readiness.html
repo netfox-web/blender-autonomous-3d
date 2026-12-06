@@ -44,6 +44,16 @@
       <p id="rd-overview-detail" class="rd-detail" hidden></p>
     </section>
 
+    <section id="lifestyle" class="rd-section">
+      <h2>生活方式候選（FIXTURE / MOCK）</h2>
+      <p>離線模擬候選，非實際圖片；正式供應商 BLOCKED，QA 僅供審查。</p>
+      <label class="rd-field">Render Pack ID <input id="lf-pack"></label>
+      <label class="rd-field">Brief <select id="lf-brief"><option>CHILD_ROOM</option><option>STUDENT_RENTAL</option><option>ENTRYWAY</option><option>SMALL_APARTMENT</option></select></label>
+      <label class="rd-field">冪等鍵 <input id="lf-key"></label>
+      <button type="button" id="lf-submit" class="rd-btn">產生候選</button>
+      <p id="lf-status" role="status"></p><ul id="lf-list"></ul>
+    </section>
+
     <section id="rd-kpi" class="rd-section" aria-labelledby="rd-h-kpi">
       <h2 id="rd-h-kpi">KPI 概覽</h2>
       <p id="rd-kpi-status" class="rd-muted">載入中…</p>
