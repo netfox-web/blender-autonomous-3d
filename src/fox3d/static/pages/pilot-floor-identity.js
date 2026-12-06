@@ -63,7 +63,7 @@
   section.append(button('註冊作業員', b => confirmAction(b, `註冊 ${name.value}`, '/api/pilot/operator/operators',
     {displayName: name.value, idempotencyKey: key('/api/pilot/operator/operators', name.value)})));
   section.append(button('查詢工單步驟', async b => {
-    b.disabled = true; steps.textContent = '';
+    b.disabled = true; steps.textContent = ''; publication.replaceChildren();
     const current = generation; const tid = committedTenant;
     try {
       const data = await request(`/api/pilot/work-orders/${encodeURIComponent(wo.value)}/traveler`, {}, tid);
