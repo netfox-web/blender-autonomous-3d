@@ -74,6 +74,121 @@ def test_generated_product_truth_pack_is_available(platform):
         'briefId': 'ENTRYWAY', 'idempotencyKey': 'generated'}).status_code == 404
 
 
+def _incomplete_product_truth_pack(platform):
+    pack = platform.product_truth.build_pack(
+        tenant_id='tenant-a',
+        placement={},
+        engineering={'engineeringHash': 'eng-only'},
+        outputs={},
+        camera={},
+        scene={},
+        used_mock=True,
+    )
+    assert pack['ok'] is False
+    for code in (
+        'missing_artworkHash',
+        'missing_placementHash',
+        'missing_cameraRecipeHash',
+        'missing_sceneRecipeHash',
+        'missing_aov_beauty',
+        'missing_aov_depth',
+        'missing_aov_normal',
+        'missing_aov_product_mask',
+        'missing_aov_artwork_mask',
+        'missing_aov_alpha',
+    ):
+        assert code in pack['acceptanceFailures']
+    return pack
+
+
+def test_failed_product_truth_pack_is_not_approved(platform, monkeypatch):
+    pack = _incomplete_product_truth_pack(platform)
+    client = TestClient(create_app(platform))
+    payload = {'renderPackId': pack['renderPackId'], 'briefId': 'CHILD_ROOM', 'idempotencyKey': 'failed'}
+    assert client.post(BASE, headers=A, json=payload).status_code == 404
+    calls = []
+    original = FixtureCandidateAdapter.generate
+
+    def counted(self, **kwargs):
+        calls.append(1)
+        return original(self, **kwargs)
+
+    monkeypatch.setattr(FixtureCandidateAdapter, 'generate', counted)
+    platform.lifestyle_store.save_pack(pack)
+    rejected = client.post(BASE, headers=A, json=payload)
+    assert rejected.status_code == 409
+    assert rejected.json().get('qaStatus') != 'APPROVED_FOR_ASSET_REVIEW'
+    assert rejected.json().get('status') != 'FIXTURE'
+    assert 'missing_artworkHash' not in rejected.text
+    assert calls == []
+    assert client.post(BASE, headers=A, json=payload).status_code == 409
+    assert client.get(BASE, headers=A).json()['items'] == []
+    assert client.post(BASE, headers=B, json={**payload, 'idempotencyKey': 'other-tenant'}).status_code == 404
+    forged = {**pack, 'ok': True, 'acceptanceFailures': [], 'renderPackId': 'forged-ok'}
+    for field in ('artworkHash', 'placementHash', 'finalUvHash', 'cameraRecipeHash', 'sceneRecipeHash'):
+        forged[field] = 'forged-' + field
+    forged['expectedIdentity'] = {**forged['expectedIdentity'], **{field: forged[field] for field in (
+        'artworkHash', 'placementHash', 'finalUvHash', 'cameraRecipeHash', 'sceneRecipeHash')}}
+    platform.lifestyle_store.save_pack(forged)
+    forged_response = client.post(
+        BASE, headers=A, json={**payload, 'renderPackId': 'forged-ok', 'idempotencyKey': 'forged'},
+    )
+    assert forged_response.status_code == 409
+    assert forged_response.json().get('qaStatus') != 'APPROVED_FOR_ASSET_REVIEW'
+    stripped = {
+        key: value for key, value in pack.items()
+        if key not in ('ok', 'acceptanceFailures', 'aovs', 'productTruthAovPackReady', 'workerEvidence')
+    }
+    stripped['renderPackId'] = 'stripped'
+    platform.lifestyle_store.save_pack(stripped)
+    stripped_response = client.post(
+        BASE, headers=A, json={**payload, 'renderPackId': 'stripped', 'idempotencyKey': 'stripped'},
+    )
+    assert stripped_response.status_code == 409
+    blanked = {**stripped, 'renderPackId': 'blanked', 'expectedIdentity': {'engineeringHash': stripped['engineeringHash']}}
+    platform.lifestyle_store.save_pack(blanked)
+    assert client.post(
+        BASE, headers=A, json={**payload, 'renderPackId': 'blanked', 'idempotencyKey': 'blanked'},
+    ).status_code == 409
+    assert calls == []
+    malformed = {'tenantId': 'tenant-a', 'renderPackId': 'bad-expected', 'engineeringHash': 'eng',
+                 'expectedIdentity': 'eng'}
+    platform.lifestyle_store.save_pack(malformed)
+    assert client.post(
+        BASE, headers=A, json={**payload, 'renderPackId': 'bad-expected', 'idempotencyKey': 'malformed'},
+    ).status_code == 409
+
+
+def test_platform_authority_rejects_self_consistent_artwork_tamper(platform):
+    import copy
+    import sqlite3
+
+    from fox3d.product_truth import run_phase_841_scenario, validate_product_truth_render_pack
+
+    pack = run_phase_841_scenario(platform, tenant_id='tenant-a')['pack']
+    tampered = copy.deepcopy(pack)
+    fake = 'f' * 64
+    tampered['artworkHash'] = fake
+    tampered['expectedIdentity'] = {**tampered['expectedIdentity'], 'artworkHash': fake}
+    for row in (tampered.get('aovs') or {}).values():
+        if isinstance(row, dict):
+            row['artworkHash'] = fake
+    worker = tampered.get('workerEvidence')
+    if isinstance(worker, dict):
+        worker['artworkHash'] = fake
+    assert validate_product_truth_render_pack(
+        tampered, expected_identity=tampered['expectedIdentity'], plat=platform,
+    ) == []
+    with sqlite3.connect(platform.lifestyle_store.path) as db:
+        db.execute('DELETE FROM packs WHERE tenant=? AND id=?', ('tenant-a', pack['renderPackId']))
+    platform.lifestyle_store.save_pack(tampered)
+    response = TestClient(create_app(platform)).post(BASE, headers=A, json={
+        'renderPackId': tampered['renderPackId'], 'briefId': 'ENTRYWAY', 'idempotencyKey': 'tampered-art'})
+    assert response.status_code == 409
+    assert response.json().get('qaStatus') != 'APPROVED_FOR_ASSET_REVIEW'
+    assert fake not in response.text
+
+
 def test_rejected_qa_is_preserved(platform, monkeypatch):
     platform.lifestyle_store.save_pack({'tenantId': 'tenant-a', 'renderPackId': 'p',
         'engineeringHash': 'eng', 'expectedIdentity': {'engineeringHash': 'eng'}})

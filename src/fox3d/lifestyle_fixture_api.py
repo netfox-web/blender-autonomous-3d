@@ -12,6 +12,10 @@ from fox3d.content_factory import canonical_lifestyle_briefs
 from fox3d.generative_gateway import FixtureCandidateAdapter, GenerativeRenderGateway
 from fox3d.ids import new_id
 from fox3d.portfolio_api import _require_body, _require_tenant, _tenant
+from fox3d.product_truth import derive_canonical_expected_identity, validate_product_truth_render_pack
+
+_LINEAGE_KEYS = ("artworkHash", "placementHash", "finalUvHash", "cameraRecipeHash", "sceneRecipeHash")
+_PRODUCT_TRUTH_KEYS = ("ok", "acceptanceFailures", "aovs", "productTruthAovPackReady", "workerEvidence")
 
 
 class LifestyleStore:
@@ -24,6 +28,79 @@ class LifestyleStore:
     def save_pack(self, pack: dict[str, Any]) -> None:
         with sqlite3.connect(self.path) as db:
             db.execute("INSERT INTO packs VALUES (?,?,?)", (pack['tenantId'], pack['renderPackId'], json.dumps(pack)))
+
+
+def _authoritative_expected(platform: Any, pack: dict[str, Any]) -> dict[str, Any]:
+    """Re-derive identity from the platform when the pack names a placement."""
+    stored = pack.get("expectedIdentity")
+    stored_identity = stored if isinstance(stored, dict) else {}
+    placement_id = pack.get("placementId")
+    if not isinstance(placement_id, str) or not placement_id.strip():
+        return stored_identity
+    raw_views = pack.get("views")
+    views = raw_views if isinstance(raw_views, dict) else {}
+    view_recipes: dict[str, Any] = {}
+    for name, row in views.items():
+        if isinstance(row, dict) and isinstance(row.get("cameraRecipe"), dict):
+            view_recipes[str(name)] = row["cameraRecipe"]
+    camera_recipe = pack.get("cameraRecipe")
+    camera = camera_recipe if isinstance(camera_recipe, dict) and camera_recipe else None
+    scene_recipe = pack.get("sceneRecipe")
+    scene = scene_recipe if isinstance(scene_recipe, dict) and scene_recipe else None
+    engineering_hash = pack.get("engineeringHash")
+    engineering = {"engineeringHash": engineering_hash} if isinstance(engineering_hash, str) else None
+    try:
+        derived = derive_canonical_expected_identity(
+            platform,
+            tenant_id=str(pack.get("tenantId") or ""),
+            placement={"placementId": placement_id},
+            engineering=engineering,
+            camera=camera,
+            scene=scene,
+            view_recipes=view_recipes or None,
+            strict=True,
+        )
+    except Exception:
+        return {"canonicalAuthorityValid": False, "canonicalFailure": "authoritative_revalidation_failed"}
+    if not isinstance(derived, dict):
+        return {"canonicalAuthorityValid": False, "canonicalFailure": "authoritative_revalidation_failed"}
+    return derived
+
+
+def _source_rejected(platform: Any, pack: Any, tenant: str, pack_id: str) -> bool:
+    """Reject a source whose lineage or product-truth evidence is not authoritative."""
+    if not isinstance(pack, dict):
+        return True
+    raw_expected = pack.get("expectedIdentity")
+    if raw_expected is not None and not isinstance(raw_expected, dict):
+        return True
+    expected = raw_expected or {}
+    if (
+        pack.get("tenantId") != tenant
+        or pack.get("renderPackId") != pack_id
+        or not pack.get("engineeringHash")
+        or expected.get("canonicalAuthorityValid") is False
+        or expected.get("engineeringHash") != pack.get("engineeringHash")
+        or any(key in expected and (not expected[key] or expected[key] != pack.get(key)) for key in _LINEAGE_KEYS)
+        or any(key in pack and not pack.get(key) for key in _LINEAGE_KEYS)
+    ):
+        return True
+    if not any(key in pack for key in _PRODUCT_TRUTH_KEYS):
+        return False
+    if pack.get("ok") is not True:
+        return True
+    recorded = pack.get("acceptanceFailures")
+    if not isinstance(recorded, list) or recorded:
+        return True
+    try:
+        failures = validate_product_truth_render_pack(
+            pack,
+            expected_identity=_authoritative_expected(platform, pack),
+            plat=platform,
+        )
+    except Exception:
+        return True
+    return bool(failures)
 
 
 def lifestyle_router(provider: Callable[[], Any]) -> APIRouter:
@@ -39,7 +116,8 @@ def lifestyle_router(provider: Callable[[], Any]) -> APIRouter:
         pack_id, brief_id, key = (str(v).strip() for v in values)
         if brief_id not in canonical_lifestyle_briefs({}):
             raise HTTPException(422, "briefId 無效")
-        store = provider().lifestyle_store
+        plat = provider()
+        store = plat.lifestyle_store
         with sqlite3.connect(store.path, timeout=30) as db:
             db.execute("BEGIN IMMEDIATE")
             prev = db.execute("SELECT pack,brief,data FROM requests WHERE tenant=? AND idem=?", (tenant, key)).fetchone()
@@ -51,15 +129,10 @@ def lifestyle_router(provider: Callable[[], Any]) -> APIRouter:
             if not row:
                 raise HTTPException(404, "找不到來源")
             pack = json.loads(row[0])
-            expected = pack.get("expectedIdentity") or {}
-            if (pack.get("tenantId") != tenant or pack.get("renderPackId") != pack_id
-                    or not pack.get("engineeringHash") or expected.get("canonicalAuthorityValid") is False
-                    or expected.get("engineeringHash") != pack.get("engineeringHash")
-                    or any(expected.get(k) is not None and expected[k] != pack.get(k)
-                           for k in ("artworkHash", "placementHash", "finalUvHash", "cameraRecipeHash", "sceneRecipeHash"))):
-                raise HTTPException(409, "來源 lineage 無效")
+            if _source_rejected(plat, pack, tenant, pack_id):
+                raise HTTPException(409, "來源證據或 lineage 不完整")
             request_id = new_id()
-            gateway = GenerativeRenderGateway(provider(), fixture_adapter=FixtureCandidateAdapter())
+            gateway = GenerativeRenderGateway(plat, fixture_adapter=FixtureCandidateAdapter())
             result = gateway.generate_lifestyle_candidate(tenant_id=tenant, request_id=request_id, mode="IMAGE",
                 brief=canonical_lifestyle_briefs(pack)[brief_id], pack=pack)
             artifacts = result.get("outputArtifacts") or []
