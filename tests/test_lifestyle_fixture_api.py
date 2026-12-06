@@ -72,3 +72,13 @@ def test_generated_product_truth_pack_is_available(platform):
     assert response.json()['status'] == 'FIXTURE'
     assert client.post(BASE, headers=B, json={'renderPackId': pack['renderPackId'],
         'briefId': 'ENTRYWAY', 'idempotencyKey': 'generated'}).status_code == 404
+
+
+def test_rejected_qa_is_preserved(platform, monkeypatch):
+    platform.lifestyle_store.save_pack({'tenantId': 'tenant-a', 'renderPackId': 'p',
+        'engineeringHash': 'eng', 'expectedIdentity': {'engineeringHash': 'eng'}})
+    monkeypatch.setattr('fox3d.generative_gateway.qa_product_consistency',
+                        lambda **kwargs: {'decision': 'REJECT_PRODUCT_DRIFT'})
+    response = TestClient(create_app(platform)).post(BASE, headers=A, json={
+        'renderPackId': 'p', 'briefId': 'CHILD_ROOM', 'idempotencyKey': 'reject'})
+    assert response.json()['qaStatus'] == 'REJECT_PRODUCT_DRIFT'
