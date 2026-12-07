@@ -128,6 +128,8 @@ def test_eco_recovers_after_portfolio_write(tmp_path, monkeypatch):
     assert client.post(url, headers={'X-Tenant-Id': 'pa'}, json=body).status_code == 500
     first_id = plat.portfolio.candidates[cid]['supersededBy']
     monkeypatch.setattr(plat.portfolio, 'persist', persist)
+    conflicting = client.post(url, headers={'X-Tenant-Id': 'pa'}, json={**body, 'idempotencyKey': 'different', 'changes': {'width': 999}})
+    assert conflicting.status_code == 403
     result = client.post(url, headers={'X-Tenant-Id': 'pa'}, json=body)
     assert result.status_code == 200
     assert result.json()['newCandidateId'] == first_id
@@ -154,3 +156,50 @@ def test_rejected_eco_recovers_after_record_write(tmp_path, monkeypatch):
     result = client.post(url, headers={'X-Tenant-Id': 'pa'}, json=body)
     assert result.status_code == 200 and result.json()['status'] == 'REJECTED'
     assert len(plat.prototype.ecos) == 1
+
+
+def test_eco_semantic_recovery_and_superseded_candidate(tmp_path):
+    plat = Platform(root=tmp_path / 'live', mock_blender=True)
+    ctx = _portfolio_setup(plat)
+    client = TestClient(create_app(plat))
+    cid = ctx['selection']['candidateId']
+    url = f'/api/prototypes/candidates/{cid}/ecos'
+    headers = {'X-Tenant-Id': 'pa'}
+    body = {'operatorId': ctx['fixture']['operatorId'], 'shiftId': ctx['shift']['shiftId'],
+            'idempotencyKey': 'first', 'reason': 'fit', 'changes': _eco_change(plat.portfolio.candidates[cid])}
+    first = client.post(url, headers=headers, json=body)
+    assert first.status_code == 200
+    assert client.post(url, headers=headers, json=body).json()['ecoId'] == first.json()['ecoId']
+    # Recovery must also work when the idempotency index is lost.
+    plat.prototype.idem.clear()
+    retry = client.post(url, headers=headers, json={**body, 'idempotencyKey': 'new-key'})
+    assert retry.status_code == 200 and retry.json()['ecoId'] == first.json()['ecoId']
+    for changes, classification in [({'width': 999}, 'ENGINEERING'), ({}, 'NON_ENGINEERING_REVISION')]:
+        result = client.post(url, headers=headers, json={**body, 'idempotencyKey': classification, 'changes': changes, 'classification': classification})
+        assert result.status_code == 403
+    assert len(plat.prototype.ecos) == 1
+
+
+def test_packaging_conflicts_and_all_certification_claims(tmp_path):
+    plat = Platform(root=tmp_path / 'live', mock_blender=True)
+    ctx = _portfolio_setup(plat)
+    client = TestClient(create_app(plat))
+    headers = {'X-Tenant-Id': 'pa'}
+    base = {'operatorId': ctx['fixture']['operatorId'], 'shiftId': ctx['shift']['shiftId']}
+    uid = client.post('/api/prototypes/units', headers=headers, json={**base, 'selectionId': ctx['selection']['selectionId'], 'idempotencyKey': 'unit'}).json()['prototypeUnitId']
+    observed = _pack_obs(plat, plat.portfolio.candidates[ctx['selection']['candidateId']])
+    url = f'/api/prototypes/units/{uid}/packaging-checklists'
+    for field, safe, failure in [('damageDefect', 'NO', 'FAIL'), ('missingParts', 'NO', 'YES'), ('packingFit', 'OK', 'FAIL')]:
+        body = {**base, 'idempotencyKey': field, 'source': 'FIXTURE', 'observed': {**observed, field: safe}, 'observations': {field: failure}}
+        assert client.post(url, headers=headers, json=body).status_code == 403
+        body['idempotencyKey'] += '-failure'
+        body['observed'][field] = failure
+        result = client.post(url, headers=headers, json=body)
+        assert result.status_code == 200 and result.json()['ok'] is False
+    stale = {**base, 'idempotencyKey': 'stale-observation', 'source': 'FIXTURE', 'observed': observed, 'observations': {'engineeringHash': 'stale'}}
+    assert client.post(url, headers=headers, json=stale).status_code == 403
+    for index, (first, second) in enumerate([({'certificationClaim': 'routine', 'testStandard': 'ISTA'}, {}),
+                                               ({'certificationClaim': 'routine'}, {'testStandard': 'certified'}),
+                                               ({'testStandard': 'routine'}, {'certificationClaim': 'ISTA'})]):
+        body = {**base, 'idempotencyKey': f'claim-{index}', 'source': 'FIXTURE', 'observed': {**observed, **first}, 'observations': second}
+        assert client.post(url, headers=headers, json=body).status_code == 403

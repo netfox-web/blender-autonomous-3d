@@ -1247,17 +1247,6 @@ class PrototypeFactory:
                 and (qty is None or int(row.get("quantity") or 0) == qty)
             ]
             rec = sorted(matches, key=lambda row: str(row.get("createdAt") or row.get("planId") or ""))[0] if matches else None
-        elif kind == "eco-accept" and len(parts) >= 4:
-            cid, from_hash = parts[2], parts[3]
-            matches = [
-                row
-                for row in self.ecos.values()
-                if row.get("tenantId") == tenant
-                and row.get("candidateId") == cid
-                and str(row.get("fromEngineeringHash") or "") == from_hash
-                and row.get("status") in {"ACCEPTED", "ACCEPTED_NON_ENGINEERING"}
-            ]
-            rec = sorted(matches, key=lambda row: str(row.get("at") or row.get("ecoId") or ""))[0] if matches else None
         return rec
 
     def _lookup_idem(self, key: str) -> dict[str, Any] | None:
@@ -2698,9 +2687,18 @@ class PrototypeFactory:
         unit = self.units[prototype_unit_id]
         self._require_tenant(unit, tenant_id)
         src = self._source_for(ident, source)
+        obs = observations or {}
+        for field in ("hardwareQty", "partCount", "packagingQty", "assemblyMinutes", "packingFit", "missingParts", "damageDefect", "engineeringHash"):
+            if field in observed and field in obs:
+                left, right = observed[field], obs[field]
+                if isinstance(left, str) and isinstance(right, str) and field != "engineeringHash":
+                    left, right = left.upper(), right.upper()
+                if left != right:
+                    raise PrototypeError("BLOCKED", f"conflicting {field} observations")
         cand = self._candidate(unit["candidateId"], tenant_id)
-        if observed.get("engineeringHash") and observed.get("engineeringHash") != unit.get("engineeringHash"):
-            raise PrototypeError("BLOCKED", "predicted vs observed engineering version mismatch")
+        for data in (observed, obs):
+            if data.get("engineeringHash") and data.get("engineeringHash") != unit.get("engineeringHash"):
+                raise PrototypeError("BLOCKED", "predicted vs observed engineering version mismatch")
         meas = self.measurements.get(unit.get("latestMeasurementId") or "")
         if meas and meas.get("engineeringHash") != unit.get("engineeringHash"):
             raise PrototypeError("BLOCKED", "predicted vs observed engineering version mismatch")
@@ -2743,8 +2741,8 @@ class PrototypeFactory:
             part_n = int(_finite_number(part_count, "partCount", allow_zero=True))
             count_ok = hardware_n == counts["hardwareQty"] and part_n == counts["partCount"]
             mismatch = not count_ok
-        claim = str(observed.get("certificationClaim") or observed.get("testStandard") or obs.get("certificationClaim") or obs.get("testStandard") or "")
-        if observed.get("certification") is True or obs.get("certification") is True or "ISTA" in claim.upper() or "CERTIFIED" in claim.upper():
+        claims = (str(data.get(field) or "").upper() for data in (observed, obs) for field in ("certificationClaim", "testStandard"))
+        if observed.get("certification") is True or obs.get("certification") is True or any("ISTA" in claim or "CERTIFIED" in claim for claim in claims):
             report = observed.get("certifiedReport") or obs.get("certifiedReport")
             if not isinstance(report, dict) or not report.get("assetId"):
                 raise PrototypeError("BLOCKED", "ISTA/certified transit testing requires certified test report DAM")
@@ -2959,6 +2957,8 @@ class PrototypeFactory:
                 return previous
         checkpoint_key = f"{tenant_id}::eco-checkpoint::{eco_key}"
         checkpoint = self.api_idem.get(checkpoint_key) if accept else None
+        if old.get("state") == "SUPERSEDED" and (not checkpoint or old.get("supersededBy") != checkpoint["candidate"]["candidateId"]):
+            raise PrototypeError("BLOCKED", "candidate has been superseded")
         eco_id = str(checkpoint["ecoId"]) if checkpoint else new_id()
         if not accept:
             body = {

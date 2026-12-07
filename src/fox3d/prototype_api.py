@@ -639,18 +639,20 @@ def prototype_router(provider: Callable[[], Any]) -> APIRouter:
         for key in ("cartonLengthMm", "cartonWidthMm", "cartonHeightMm", "packedWeightKg"):
             number(observed.get(key), key, zero=False)
         for key in ("hardwareQty", "partCount", "packagingQty", "assemblyMinutes"):
-            value = observed.get(key, observations.get(key))
-            if value is not None:
-                number(value, key)
-                if key in {"hardwareQty", "partCount"} and value != int(value):
-                    raise HTTPException(422, f"{key} 須為整數")
+            for data in (observed, observations):
+                value = data.get(key)
+                if value is not None:
+                    number(value, key)
+                    if key in {"hardwareQty", "partCount"} and value != int(value):
+                        raise HTTPException(422, f"{key} 須為整數")
         allowed = {"packingFit": {"OK", "PASS", "YES", "FAIL", "MISMATCH", "NO"},
                    "missingParts": {"NO", "OK", "PASS", "YES", "TRUE", "FAIL", "MISSING", "FALSE"},
                    "damageDefect": {"NO", "OK", "PASS", "YES", "TRUE", "FAIL", "DAMAGED", "FALSE"}}
         for key, choices in allowed.items():
-            value = observed.get(key, observations.get(key))
-            if value is not None and (not isinstance(value, str) or value.upper() not in choices):
-                raise HTTPException(422, f"{key} 無效")
+            for data in (observed, observations):
+                value = data.get(key)
+                if value is not None and (not isinstance(value, str) or value.upper() not in choices):
+                    raise HTTPException(422, f"{key} 無效")
         for data in (observed, observations):
             for key in ("engineeringHash", "certificationClaim", "testStandard"):
                 if key in data and (not isinstance(data[key], str) or not data[key].strip()):
