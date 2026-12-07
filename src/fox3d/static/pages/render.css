@@ -286,7 +286,11 @@ body {
 .st-blocked,
 .st-stub,
 .st-plan,
-.st-partial {
+.st-partial,
+.st-experimental,
+.st-candidate,
+.st-approved,
+.st-production {
   display: inline-block;
   font-size: 11px;
   border-radius: 999px;
@@ -312,6 +316,28 @@ body {
 .st-partial {
   background: var(--err-soft);
   color: var(--err);
+}
+.st-experimental {
+  background: var(--stub-soft);
+  color: var(--stub);
+}
+.st-candidate {
+  background: var(--plan-soft);
+  color: var(--plan);
+}
+.st-approved {
+  background: var(--mock-soft);
+  color: var(--mock);
+}
+.st-production {
+  background: #e8f5e9;
+  color: #1b5e20;
+}
+.rd-check {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
 }
 .rd-panel-head {
   display: flex;

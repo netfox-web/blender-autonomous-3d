@@ -1,0 +1,311 @@
+"""HTTP API tests for studio recipe persistence and /api/pages/render studio routes."""
+
+from __future__ import annotations
+
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from threading import Lock
+from typing import Any
+
+import pytest
+from fastapi.testclient import TestClient
+
+from fox3d.api import create_app
+from fox3d.infra import Recipe
+from fox3d.platform import Platform
+from fox3d.render_studio_recipes import ensure_hydrated
+from fox3d.studio import MaterialEngine
+
+TENANT_A = "tenant-a"
+TENANT_B = "tenant-b"
+H_A = {"X-Tenant-Id": TENANT_A}
+H_B = {"X-Tenant-Id": TENANT_B}
+
+PRESETS = "/api/pages/render/studio-presets"
+COMPILE = "/api/pages/render/studio-compile"
+MATERIAL = "/api/pages/render/material-suggestions"
+INTEL = "/api/pages/render/recipe-intelligence"
+RESEARCH = "/api/pages/render/recipe-research/idle"
+
+
+def _create_twin(platform: Platform, *, tenant: str = TENANT_A, sku: str = "SQ-STU-1") -> dict[str, Any]:
+    return platform.create_twin(
+        {
+            "tenantId": tenant,
+            "sku": sku,
+            "dimensions": {"width": 600, "height": 900, "depth": 400},
+        }
+    )
+
+
+def test_studio_presets_lists_catalog(platform: Platform) -> None:
+    client = TestClient(create_app(platform))
+    res = client.get(PRESETS)
+    assert res.status_code == 200
+    body = res.json()
+    assert "WHITE_STUDIO" in body["scenes"]
+    assert "HERO_SHOT" in body["cameras"]
+    assert "SOFTBOX" in body["lighting"]
+    assert "plastic" in body["materials"]
+
+
+def test_studio_compile_validates_presets_and_twin_tenant(platform: Platform) -> None:
+    twin_a = _create_twin(platform, tenant=TENANT_A)
+    client = TestClient(create_app(platform))
+
+    bad = client.post(
+        COMPILE,
+        headers=H_A,
+        json={"twinId": twin_a["twinId"], "studio": "NOPE", "camera": "HERO_SHOT", "lighting": "SOFTBOX"},
+    )
+    assert bad.status_code == 422
+
+    missing = client.post(COMPILE, headers=H_B, json={"twinId": twin_a["twinId"]})
+    assert missing.status_code == 404
+
+    ok = client.post(
+        COMPILE,
+        headers=H_A,
+        json={"twinId": twin_a["twinId"], "studio": "WHITE_STUDIO", "camera": "HERO_SHOT", "lighting": "SOFTBOX"},
+    )
+    assert ok.status_code == 200
+    body = ok.json()
+    assert "sceneGraph" in body and "dsl" in body
+    assert body["dsl"]["scene"] == "WHITE_STUDIO"
+
+
+def test_material_suggestions_idempotent_and_concurrent(
+    platform: Platform,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    twin = _create_twin(platform)
+    client = TestClient(create_app(platform))
+    payload = {
+        "twinId": twin["twinId"],
+        "images": ["https://example.invalid/a.png"],
+        "metadata": {"hint": "matte"},
+        "idempotencyKey": "mat-once",
+    }
+
+    calls = 0
+    call_lock = Lock()
+    orig_suggest = MaterialEngine.suggest
+
+    def counted_suggest(self: MaterialEngine, **kwargs: Any) -> dict[str, Any]:
+        nonlocal calls
+        with call_lock:
+            calls += 1
+        return orig_suggest(self, **kwargs)
+
+    monkeypatch.setattr(MaterialEngine, "suggest", counted_suggest)
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        responses = list(pool.map(lambda _: client.post(MATERIAL, headers=H_A, json=payload), range(4)))
+
+    assert all(r.status_code == 200 for r in responses), [r.text for r in responses]
+    first = responses[0].json()
+    assert all(r.json() == first for r in responses)
+    assert calls == 1
+    assert first["overwroteTwin"] is False
+    assert first["status"] == "EXPERIMENTAL"
+
+    conflict = client.post(
+        MATERIAL,
+        headers=H_A,
+        json={**payload, "images": ["https://example.invalid/other.png"]},
+    )
+    assert conflict.status_code == 409
+
+
+def test_material_suggestions_persist_across_restart(platform: Platform) -> None:
+    twin = _create_twin(platform, sku="SQ-PERSIST-MAT")
+    client = TestClient(create_app(platform))
+    created = client.post(
+        MATERIAL,
+        headers=H_A,
+        json={
+            "twinId": twin["twinId"],
+            "images": [],
+            "metadata": {},
+            "idempotencyKey": "persist-mat-1",
+        },
+    )
+    assert created.status_code == 200
+    recipe_id = created.json()["recipeId"]
+
+    restarted = Platform(root=platform.root, mock_blender=True)
+    restarted_client = TestClient(create_app(restarted))
+    listed = restarted_client.get(INTEL, headers=H_A, params={"type": "MATERIAL", "status": "EXPERIMENTAL"})
+    assert listed.status_code == 200
+    ids = {item["recipeId"] for item in listed.json()["items"]}
+    assert recipe_id in ids
+
+
+def test_recipe_intelligence_filters_and_cross_tenant_hidden(platform: Platform) -> None:
+    twin = _create_twin(platform, tenant=TENANT_A)
+    client = TestClient(create_app(platform))
+    created = client.post(
+        MATERIAL,
+        headers=H_A,
+        json={"twinId": twin["twinId"], "images": [], "metadata": {}, "idempotencyKey": "intel-1"},
+    )
+    recipe_id = created.json()["recipeId"]
+
+    other = client.get(INTEL, headers=H_B)
+    assert recipe_id not in {r["recipeId"] for r in other.json()["items"]}
+
+    filtered = client.get(INTEL, headers=H_A, params={"type": "MATERIAL", "status": "EXPERIMENTAL", "limit": 5})
+    assert any(r["recipeId"] == recipe_id for r in filtered.json()["items"])
+    assert client.get(INTEL, headers=H_A, params={"limit": 0}).status_code == 422
+
+
+def test_research_idle_blocked_when_gpu_busy_and_idempotent(platform: Platform) -> None:
+    client = TestClient(create_app(platform))
+    blocked = client.post(
+        RESEARCH,
+        headers=H_A,
+        json={"gpuIdle": False, "idempotencyKey": "idle-blocked"},
+    )
+    assert blocked.status_code == 200
+    body = blocked.json()
+    assert body["status"] == "BLOCKED"
+    assert body["createdCount"] == 0
+
+    idle = client.post(RESEARCH, headers=H_A, json={"gpuIdle": True, "idempotencyKey": "idle-once"})
+    assert idle.status_code == 200
+    first = idle.json()
+    assert first["status"] == "OK"
+    assert first["createdCount"] > 0
+
+    replay = client.post(RESEARCH, headers=H_A, json={"gpuIdle": True, "idempotencyKey": "idle-once"})
+    assert replay.json() == first
+
+    again_blocked = client.post(RESEARCH, headers=H_A, json={"gpuIdle": False, "idempotencyKey": "idle-blocked-2"})
+    assert again_blocked.json()["status"] == "BLOCKED"
+
+
+def test_promote_rules_and_usage_idempotency(platform: Platform) -> None:
+    twin = _create_twin(platform)
+    client = TestClient(create_app(platform))
+    created = client.post(
+        MATERIAL,
+        headers=H_A,
+        json={"twinId": twin["twinId"], "images": [], "metadata": {}, "idempotencyKey": "promote-mat"},
+    )
+    recipe_id = created.json()["recipeId"]
+
+    system_prod = next(
+        r
+        for r in platform.recipes.find(tenant_id=TENANT_A)
+        if r.tenant_id == "system" and r.status == "PRODUCTION"
+    )
+    deny_system = client.post(
+        f"/api/pages/render/recipe-research/{system_prod.recipe_id}/promote",
+        headers=H_A,
+        json={"to": "APPROVED"},
+    )
+    assert deny_system.status_code == 403
+
+    deny_prod_target = client.post(
+        f"/api/pages/render/recipe-research/{recipe_id}/promote",
+        headers=H_A,
+        json={"to": "PRODUCTION"},
+    )
+    assert deny_prod_target.status_code == 422
+
+    approved = client.post(
+        f"/api/pages/render/recipe-research/{recipe_id}/promote",
+        headers=H_A,
+        json={"to": "APPROVED"},
+    )
+    assert approved.status_code == 200
+    assert approved.json()["status"] == "APPROVED"
+
+    downgrade = client.post(
+        f"/api/pages/render/recipe-research/{recipe_id}/promote",
+        headers=H_A,
+        json={"to": "CANDIDATE"},
+    )
+    assert downgrade.status_code == 422
+
+    cross = client.post(
+        f"/api/pages/render/recipe-research/{recipe_id}/promote",
+        headers=H_B,
+        json={"to": "CANDIDATE"},
+    )
+    assert cross.status_code == 404
+
+    usage_url = f"/api/pages/render/recipe-intelligence/{recipe_id}/usage"
+    u1 = client.post(usage_url, headers=H_A, json={"idempotencyKey": "u-1", "success": True})
+    u2 = client.post(usage_url, headers=H_A, json={"idempotencyKey": "u-1", "success": True})
+    assert u1.status_code == 200 and u2.status_code == 200
+    assert u1.json()["usageCount"] == u2.json()["usageCount"] == 1
+    assert u2.json()["idempotentReplay"] is True
+
+
+def test_system_production_recipes_not_overwritten_on_hydrate(tmp_path: Path) -> None:
+    root = tmp_path / "data"
+    plat = Platform(root=root, mock_blender=True)
+    system_scene = plat.recipes.get("scene:WHITE_STUDIO")
+    assert system_scene is not None
+    original_version = system_scene.version
+
+    db_path = root / "render_core" / "studio_recipes.sqlite3"
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    import sqlite3
+
+    malicious = Recipe(
+        recipe_id="scene:WHITE_STUDIO",
+        recipe_key="WHITE_STUDIO",
+        recipe_type="SCENE",
+        status="EXPERIMENTAL",
+        tenant_id="system",
+        name="evil",
+        configuration={},
+    )
+    with sqlite3.connect(db_path) as db:
+        from fox3d.render_studio_recipes import _ensure_schema, _recipe_to_json
+
+        _ensure_schema(db)
+        db.execute(
+            "INSERT INTO tenant_recipes (tenant, recipe_id, data) VALUES (?, ?, ?)",
+            ("system", malicious.recipe_id, _recipe_to_json(malicious)),
+        )
+        db.commit()
+
+    ensure_hydrated(plat)
+    after = plat.recipes.get("scene:WHITE_STUDIO")
+    assert after is not None
+    assert after.status == "PRODUCTION"
+    assert after.version == original_version
+
+
+def test_malformed_bodies_return_422(platform: Platform) -> None:
+    client = TestClient(create_app(platform))
+    material_bodies: list[Any] = [
+        None,
+        [],
+        {},
+        {"twinId": "x"},
+        {"twinId": "x", "idempotencyKey": ""},
+        {"twinId": "x", "idempotencyKey": "k", "images": "bad"},
+    ]
+    research_bodies: list[Any] = [None, [], {}, {"idempotencyKey": ""}, {"gpuIdle": "yes", "idempotencyKey": "k"}]
+    for body in material_bodies:
+        assert client.post(MATERIAL, headers=H_A, json=body).status_code == 422
+    for body in research_bodies:
+        assert client.post(RESEARCH, headers=H_A, json=body).status_code == 422
+
+
+def test_openapi_registers_studio_routes(platform: Platform) -> None:
+    paths = set(create_app(platform).openapi()["paths"].keys())
+    for path in (
+        PRESETS,
+        COMPILE,
+        MATERIAL,
+        INTEL,
+        RESEARCH,
+        "/api/pages/render/recipe-research/{recipe_id}/promote",
+        "/api/pages/render/recipe-intelligence/{recipe_id}/usage",
+    ):
+        assert path in paths

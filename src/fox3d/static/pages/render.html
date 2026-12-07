@@ -9,6 +9,7 @@
   <script defer src="/admin/recipes/assets/fox3d-shell.js"></script>
   <script defer src="/admin/pages/assets/render.js"></script>
   <script defer src="/admin/pages/assets/render-media.js"></script>
+  <script defer src="/admin/pages/assets/render-studio.js"></script>
 </head>
 <body>
   <main class="rd">
@@ -270,6 +271,109 @@
           <div class="rd-actions">
             <button type="button" id="rd-confirm-media-yes" class="rd-btn rd-btn-primary">確認</button>
             <button type="button" id="rd-confirm-media-no" class="rd-btn">取消</button>
+          </div>
+        </div>
+      </dialog>
+    </section>
+
+    <section class="rd-section" id="studio-recipes" aria-labelledby="rd-studio-title">
+      <h2 id="rd-studio-title">攝影棚場景 DSL 與 Recipe 智慧</h2>
+      <p class="rd-hint">編譯場景 DSL、建立實驗材質 Recipe、查看租戶 Recipe 智慧統計，並在 GPU 閒置時執行離線研究（MOCK heuristic，不呼叫付費 API）。</p>
+
+      <p id="rd-studio-status" class="rd-banner" role="status" aria-live="polite" hidden></p>
+
+      <div class="rd-split">
+        <div class="rd-panel">
+          <div class="rd-panel-head">
+            <h3>Recipe 列表</h3>
+            <button type="button" id="rd-studio-refresh" class="rd-btn">重新整理 Recipe</button>
+          </div>
+          <div id="rd-studio-loading" class="rd-muted">載入中…</div>
+          <div id="rd-studio-empty" class="rd-muted" hidden>目前沒有可顯示的 Recipe。</div>
+          <div id="rd-studio-error" class="rd-error" hidden></div>
+          <div class="rd-scroll">
+            <table id="rd-studio-table" class="rd-table" hidden>
+              <thead>
+                <tr>
+                  <th>編號</th>
+                  <th>類型</th>
+                  <th>狀態</th>
+                  <th>使用量</th>
+                  <th>名稱</th>
+                </tr>
+              </thead>
+              <tbody id="rd-studio-body"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="rd-panel" id="rd-studio-detail-panel">
+          <h3>Recipe 明細</h3>
+          <p id="rd-studio-detail-empty" class="rd-muted">點選左側一列查看明細。</p>
+          <div id="rd-studio-detail-meta" class="rd-media-meta" hidden></div>
+          <pre id="rd-studio-detail" class="rd-json" hidden></pre>
+          <div id="rd-studio-detail-actions" class="rd-actions" hidden>
+            <button type="button" id="rd-studio-promote-candidate" class="rd-btn">晉升至 CANDIDATE</button>
+            <button type="button" id="rd-studio-promote-approved" class="rd-btn rd-btn-primary">晉升至 APPROVED</button>
+            <button type="button" id="rd-studio-record-usage" class="rd-btn">記錄成功使用</button>
+          </div>
+        </div>
+      </div>
+
+      <details class="rd-form-block" open>
+        <summary>場景 DSL 編譯與材質建議</summary>
+        <form id="rd-form-studio-compile" class="rd-form">
+          <label>分身編號（twinId）
+            <input id="rd-studio-compile-twin" name="twinId" required placeholder="請輸入 twinId" spellcheck="false">
+          </label>
+          <label>場景（studio）
+            <select id="rd-studio-scene" name="studio"></select>
+          </label>
+          <label>鏡頭（camera）
+            <select id="rd-studio-camera" name="camera"></select>
+          </label>
+          <label>燈光（lighting）
+            <select id="rd-studio-lighting" name="lighting"></select>
+          </label>
+          <button type="submit" id="rd-studio-compile-submit" class="rd-btn">編譯場景 DSL</button>
+        </form>
+        <pre id="rd-studio-compile-out" class="rd-json" hidden></pre>
+
+        <form id="rd-form-material" class="rd-form">
+          <label>材質建議用分身（twinId）
+            <input id="rd-studio-material-twin" name="twinId" required spellcheck="false">
+          </label>
+          <label>圖片 URL 列表（JSON 陣列，可留空）
+            <input id="rd-studio-images" name="images" placeholder='["https://example.invalid/a.png"]' spellcheck="false">
+          </label>
+          <label>冪等鍵（idempotencyKey）
+            <input id="rd-studio-material-idem" name="idempotencyKey" spellcheck="false">
+          </label>
+          <button type="submit" id="rd-studio-material-submit" class="rd-btn rd-btn-primary">建立實驗材質 Recipe</button>
+        </form>
+      </details>
+
+      <details class="rd-form-block">
+        <summary>離線 Recipe 研究（GPU 閒置）</summary>
+        <form id="rd-form-research" class="rd-form">
+          <label class="rd-check">
+            <input id="rd-studio-gpu-idle" type="checkbox" checked> GPU 閒置（gpuIdle）
+          </label>
+          <label>冪等鍵（idempotencyKey）
+            <input id="rd-studio-research-idem" name="idempotencyKey" spellcheck="false">
+          </label>
+          <button type="submit" id="rd-studio-research-submit" class="rd-btn">執行離線研究</button>
+        </form>
+      </details>
+
+      <dialog id="rd-confirm-studio" class="rd-confirm-dialog" aria-labelledby="rd-confirm-studio-title">
+        <div class="rd-confirm-card">
+          <h3 id="rd-confirm-studio-title">確認操作</h3>
+          <p id="rd-confirm-studio-text"></p>
+          <pre id="rd-confirm-studio-snap" class="rd-snap"></pre>
+          <div class="rd-actions">
+            <button type="button" id="rd-confirm-studio-yes" class="rd-btn rd-btn-primary">確認</button>
+            <button type="button" id="rd-confirm-studio-no" class="rd-btn">取消</button>
           </div>
         </div>
       </dialog>
