@@ -11,14 +11,30 @@
 </head>
 <body>
 <main class="system">
-  <header><p class="eyebrow">AUTONOMOUS 3D</p><h1>系統狀態</h1><p>查看服務、主機偵測與未認領的路由。</p><button id="refresh" type="button">重新載入</button></header>
+  <header><p class="eyebrow">AUTONOMOUS 3D</p><h1>系統狀態</h1><p>查看服務、主機偵測、功能路由覆蓋、本機算力登記與沙箱真相邊界。</p><button id="refresh" type="button">重新載入</button></header>
   <div class="grid">
     <section aria-labelledby="health-title"><h2 id="health-title">服務健康</h2><div id="health" aria-live="polite">載入中…</div></section>
     <section aria-labelledby="blender-title"><h2 id="blender-title">Blender 與運算裝置</h2><div id="blender" aria-live="polite">載入中…</div></section>
     <section aria-labelledby="gpu-title"><h2 id="gpu-title">GPU 偵測</h2><div id="gpu" aria-live="polite">載入中…</div></section>
     <section aria-labelledby="routes-title"><h2 id="routes-title">未認領路由</h2><div id="routes" aria-live="polite">載入中…</div></section>
+    <section aria-labelledby="coverage-title"><h2 id="coverage-title">功能路由覆蓋統計</h2><div id="coverage" aria-live="polite">載入中…</div></section>
+    <section aria-labelledby="nodes-title">
+      <h2 id="nodes-title">算力節點與優雅排空控制</h2>
+      <label for="node-reason">控制原因</label>
+      <input id="node-reason" maxlength="200" autocomplete="off">
+      <p id="node-form-error" role="alert"></p>
+      <div id="nodes" aria-live="polite">載入中…</div>
+    </section>
+    <section aria-labelledby="sandbox-title"><h2 id="sandbox-title">腳本簽章與沙箱安全邊界</h2><div id="sandbox" aria-live="polite">載入中…</div></section>
     <section aria-labelledby="docs-title"><h2 id="docs-title">API 文件</h2><p><a href="/docs">互動式 API 文件</a> · <a href="/redoc">API 參考文件</a> · <a href="/openapi.json">OpenAPI 規格</a></p></section>
   </div>
+  <dialog id="node-dialog">
+    <h3 id="node-dialog-title">節點控制確認</h3>
+    <p id="node-dialog-summary"></p>
+    <p id="node-dialog-error" role="alert"></p>
+    <button id="node-cancel" type="button">取消</button>
+    <button id="node-confirm" type="button">確認送出</button>
+  </dialog>
 </main>
 </body>
 </html>
