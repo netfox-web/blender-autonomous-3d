@@ -2,13 +2,17 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import nullcontext
+from types import SimpleNamespace
 from typing import Any
 
 from fastapi import APIRouter, Body, Header, HTTPException
 
 from fox3d.ids import stable_hash
+from fox3d.mfg_release import ManufacturingReleaseService
+from fox3d.workorder import WorkOrderService
 from fox3d.infra import validate_tenant_id
-from fox3d.storelock import FileLock
+from fox3d.storelock import process_lock
 from fox3d.traveler import build_traveler_packet, store_traveler
 
 
@@ -144,11 +148,24 @@ def pilot_identity_router(provider: Callable[[], Any]) -> APIRouter:
         key = _text(_body(payload), 'idempotencyKey')
         pilot = provider().pilot
         asset_id = 'traveler-' + stable_hash([tid, work_order_id, key])
-        # Serialize across both threads and processes sharing the DAM root.
-        with pilot.identity._lock, FileLock(pilot.platform.root / "traveler-publish.lock"):
+        # Serialize across threads and processes with workorder/release source writes.
+        release_lock = pilot.releases.storage_lock() if pilot.releases is not None else nullcontext()
+        workorder_lock = pilot.workorders.storage_lock()
+        publish_lock = process_lock(pilot.platform.root / "traveler-publish.lock")
+        with pilot.identity._lock, release_lock, workorder_lock, publish_lock:
             try:
-                packet = build_traveler_packet(pilot, tenant_id=tid, work_order_id=work_order_id)
-                if not packet['valid'] or packet['state'] == 'BLOCKED':
+                # Read independent snapshots: reloading the shared services would discard
+                # unrelated in-memory changes in this worker.
+                current = SimpleNamespace(
+                    workorders=WorkOrderService(root=pilot.workorders.root) if pilot.workorders.root else pilot.workorders,
+                    releases=(
+                        ManufacturingReleaseService(root=pilot.releases.root)
+                        if pilot.releases is not None and pilot.releases.root
+                        else pilot.releases
+                    ),
+                )
+                packet = build_traveler_packet(current, tenant_id=tid, work_order_id=work_order_id)
+                if not packet['valid'] or packet['state'] in {'BLOCKED', 'CANCELLED', 'REJECTED'}:
                     raise HTTPException(409, '工單已過期或遭封鎖')
                 try:
                     asset = pilot.platform.dam.get(asset_id, tenant_id=tid)

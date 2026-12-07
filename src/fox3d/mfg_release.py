@@ -10,6 +10,7 @@ import csv
 import io
 import json
 import threading
+from contextlib import AbstractContextManager, nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -18,6 +19,7 @@ from fox3d.infra import utcnow
 from fox3d.inventory import atomic_write_json, read_json
 from fox3d.journal import emit
 from fox3d.manufacturing import HARDWARE_REGISTRY, NestingEngine, edge_banding_edges, edge_banding_length_mm
+from fox3d.storelock import process_lock
 
 RELEASE_STATES = (
     "DRAFT",
@@ -120,21 +122,28 @@ class ManufacturingReleaseService:
         self._idem: dict[str, str] = {}
         self.load()
 
+    def storage_lock(self) -> AbstractContextManager[None]:
+        if not self.root:
+            return nullcontext()
+        return process_lock(self.root / "releases.lock")
+
     def load(self) -> None:
         if not self.root:
             return
-        payload = read_json(self.root / "releases.json") or {}
-        self.releases = {r["releaseId"]: r for r in payload.get("releases") or []}
-        self._idem = dict(payload.get("idem") or {})
-        self.packets = dict(payload.get("packets") or {})
+        with self._lock, self.storage_lock():
+            payload = read_json(self.root / "releases.json") or {}
+            self.releases = {r["releaseId"]: r for r in payload.get("releases") or []}
+            self._idem = dict(payload.get("idem") or {})
+            self.packets = dict(payload.get("packets") or {})
 
     def persist(self) -> None:
         if not self.root:
             return
-        atomic_write_json(
-            self.root / "releases.json",
-            {"releases": list(self.releases.values()), "idem": self._idem, "packets": self.packets},
-        )
+        with self._lock, self.storage_lock():
+            atomic_write_json(
+                self.root / "releases.json",
+                {"releases": list(self.releases.values()), "idem": self._idem, "packets": self.packets},
+            )
 
     def get(self, release_id: str) -> dict[str, Any]:
         return self.releases[release_id]
@@ -147,7 +156,7 @@ class ManufacturingReleaseService:
         created_by: str,
         idempotency_key: str | None = None,
     ) -> dict[str, Any]:
-        with self._lock:
+        with self._lock, self.storage_lock():
             raw_key = idempotency_key or f"{snap['productId']}:{snap['productVersion']}:{snap.get('engineeringHash')}"
             key = f"{tenant_id}::rel::{raw_key}"
             if key in self._idem:
@@ -221,58 +230,60 @@ class ManufacturingReleaseService:
         )
 
     def validate(self, release_id: str) -> dict[str, Any]:
-        rec = self.releases[release_id]
-        if rec["status"] in {"STALE", "CANCELLED"}:
-            raise PermissionError(f"cannot validate {rec['status']}")
-        snap = rec["snapshot"]
-        missing = [k for k in ("engineeringHash", "bomHash") if not snap.get(k)]
-        if missing:
-            raise ValueError(f"missing hashes: {missing}")
-        from fox3d.qc import plan_for_family, plan_hash
+        with self._lock, self.storage_lock():
+            rec = self.releases[release_id]
+            if rec["status"] in {"STALE", "CANCELLED"}:
+                raise PermissionError(f"cannot validate {rec['status']}")
+            snap = rec["snapshot"]
+            missing = [k for k in ("engineeringHash", "bomHash") if not snap.get(k)]
+            if missing:
+                raise ValueError(f"missing hashes: {missing}")
+            from fox3d.qc import plan_for_family, plan_hash
 
-        plan = plan_for_family(rec.get("productFamily") or "KD_FURNITURE")
-        rec["snapshot"]["qcPlan"] = plan
-        rec["qcPlanHash"] = plan_hash(plan)
-        rec["hashes"]["qcPlanHash"] = rec["qcPlanHash"]
-        rec["snapshot"]["qcPlanHash"] = rec["qcPlanHash"]
-        rec["status"] = "VALIDATED"
-        rec["validatedAt"] = _now()
-        rec["releaseHash"] = self._release_hash(rec)
-        artifacts = self._build_packet(rec)
-        self.packets[release_id] = artifacts
-        rec["checksumManifest"] = self._checksums(artifacts)
-        emit(
-            self,
-            "release.validate",
-            tenant_id=rec["tenantId"],
-            aggregate_type="ManufacturingRelease",
-            aggregate_id=rec["releaseId"],
-            actor="system",
-            payload={"status": "VALIDATED"},
-            release_hash=rec["releaseHash"],
-            semantic_key=f"{rec['tenantId']}::rel-validate::{rec['releaseId']}",
-        )
-        return rec
+            plan = plan_for_family(rec.get("productFamily") or "KD_FURNITURE")
+            rec["snapshot"]["qcPlan"] = plan
+            rec["qcPlanHash"] = plan_hash(plan)
+            rec["hashes"]["qcPlanHash"] = rec["qcPlanHash"]
+            rec["snapshot"]["qcPlanHash"] = rec["qcPlanHash"]
+            rec["status"] = "VALIDATED"
+            rec["validatedAt"] = _now()
+            rec["releaseHash"] = self._release_hash(rec)
+            artifacts = self._build_packet(rec)
+            self.packets[release_id] = artifacts
+            rec["checksumManifest"] = self._checksums(artifacts)
+            emit(
+                self,
+                "release.validate",
+                tenant_id=rec["tenantId"],
+                aggregate_type="ManufacturingRelease",
+                aggregate_id=rec["releaseId"],
+                actor="system",
+                payload={"status": "VALIDATED"},
+                release_hash=rec["releaseHash"],
+                semantic_key=f"{rec['tenantId']}::rel-validate::{rec['releaseId']}",
+            )
+            return rec
 
     def submit_approval(self, release_id: str, *, actor: str) -> dict[str, Any]:
-        rec = self.releases[release_id]
-        if rec["status"] not in {"VALIDATED", "WAITING_APPROVAL"}:
-            raise PermissionError(rec["status"])
-        rec["status"] = "WAITING_APPROVAL"
-        rec["submittedBy"] = actor
-        rec["submittedAt"] = _now()
-        emit(
-            self,
-            "release.submit_approval",
-            tenant_id=rec["tenantId"],
-            aggregate_type="ManufacturingRelease",
-            aggregate_id=rec["releaseId"],
-            actor=actor,
-            payload={"status": "WAITING_APPROVAL"},
-            release_hash=rec.get("releaseHash"),
-            semantic_key=f"{rec['tenantId']}::rel-submit::{rec['releaseId']}",
-        )
-        return rec
+        with self._lock, self.storage_lock():
+            rec = self.releases[release_id]
+            if rec["status"] not in {"VALIDATED", "WAITING_APPROVAL"}:
+                raise PermissionError(rec["status"])
+            rec["status"] = "WAITING_APPROVAL"
+            rec["submittedBy"] = actor
+            rec["submittedAt"] = _now()
+            emit(
+                self,
+                "release.submit_approval",
+                tenant_id=rec["tenantId"],
+                aggregate_type="ManufacturingRelease",
+                aggregate_id=rec["releaseId"],
+                actor=actor,
+                payload={"status": "WAITING_APPROVAL"},
+                release_hash=rec.get("releaseHash"),
+                semantic_key=f"{rec['tenantId']}::rel-submit::{rec['releaseId']}",
+            )
+            return rec
 
     def approve(
         self,
@@ -282,108 +293,112 @@ class ManufacturingReleaseService:
         audit_hash: str | None = None,
         expected_release_hash: str | None = None,
     ) -> dict[str, Any]:
-        rec = self.releases[release_id]
-        if rec["status"] != "WAITING_APPROVAL":
-            raise PermissionError("Human Approval Gate: WAITING_APPROVAL required")
-        if rec["status"] in FORBIDDEN_STATES:
-            raise PermissionError("LIVE machine states forbidden")
-        release_hash = self._release_hash(rec)
-        if expected_release_hash and expected_release_hash != release_hash:
-            raise PermissionError("approval for release A cannot authorize release B")
-        rec["status"] = "APPROVED_FOR_MANUAL_RELEASE"
-        rec["approvedBy"] = actor
-        rec["approvedAt"] = _now()
-        rec["releaseHash"] = release_hash
-        rec["approvedReleaseHash"] = rec["releaseHash"]
-        rec["approvalAuditHash"] = audit_hash or stable_hash(
-            {"actor": actor, "releaseId": release_id, "releaseHash": rec["releaseHash"], "at": rec["approvedAt"]}
-        )
-        rec["immutable"] = True
-        rec["frozenCost"] = self._freeze_cost(rec["snapshot"])
-        rec["equalsLiveCnc"] = False
-        rec["liveMachineControl"] = False
-        emit(
-            self,
-            "release.approve",
-            tenant_id=rec["tenantId"],
-            aggregate_type="ManufacturingRelease",
-            aggregate_id=rec["releaseId"],
-            actor=actor,
-            payload={"status": rec["status"], "approvedReleaseHash": rec.get("approvedReleaseHash")},
-            release_hash=rec.get("releaseHash"),
-            semantic_key=f"{rec['tenantId']}::rel-approve::{rec['releaseId']}",
-        )
-        return rec
-
-    def release_for_manual_execution(self, release_id: str, *, actor: str) -> dict[str, Any]:
-        rec = self.releases[release_id]
-        if rec["status"] != "APPROVED_FOR_MANUAL_RELEASE":
-            raise PermissionError(rec["status"])
-        if rec.get("stale"):
-            raise PermissionError("stale release cannot execute")
-        rec["status"] = "RELEASED_FOR_MANUAL_EXECUTION"
-        rec["releasedAt"] = _now()
-        rec["releasedBy"] = actor
-        rec["liveMachineControl"] = False
-        emit(
-            self,
-            "release.release_for_manual_execution",
-            tenant_id=rec["tenantId"],
-            aggregate_type="ManufacturingRelease",
-            aggregate_id=rec["releaseId"],
-            actor=actor,
-            payload={"status": rec["status"]},
-            release_hash=rec.get("releaseHash"),
-            semantic_key=f"{rec['tenantId']}::rel-exec::{rec['releaseId']}",
-        )
-        return rec
-
-    def cancel(self, release_id: str, *, actor: str) -> dict[str, Any]:
-        rec = self.releases[release_id]
-        rec["status"] = "CANCELLED"
-        rec["cancelledBy"] = actor
-        rec["cancelledAt"] = _now()
-        rec["immutable"] = True
-        emit(
-            self,
-            "release.cancel",
-            tenant_id=rec["tenantId"],
-            aggregate_type="ManufacturingRelease",
-            aggregate_id=rec["releaseId"],
-            actor=actor,
-            payload={"status": "CANCELLED"},
-            release_hash=rec.get("releaseHash"),
-            semantic_key=f"{rec['tenantId']}::rel-cancel::{rec['releaseId']}",
-        )
-        return rec
-
-    def refresh_stale(self, release_id: str, current: dict[str, Any]) -> dict[str, Any]:
-        rec = self.releases[release_id]
-        bound = rec.get("hashes") or {}
-        now_hashes = _bound_hashes(current if "engineeringHash" in current else product_snapshot(current, family=rec.get("productFamily")))
-        stale = False
-        for key in HASH_KEYS:
-            if bound.get(key) and now_hashes.get(key) and str(bound[key]) != str(now_hashes[key]):
-                stale = True
-        if stale:
-            rec = dict(rec)
-            rec["stale"] = True
-            rec["status"] = "STALE"
-            rec["staleReason"] = "upstream engineering/BOM/material/nesting/packaging/cost-policy hash changed"
-            rec["staleAt"] = _now()
-            self.releases[release_id] = rec
+        with self._lock, self.storage_lock():
+            rec = self.releases[release_id]
+            if rec["status"] != "WAITING_APPROVAL":
+                raise PermissionError("Human Approval Gate: WAITING_APPROVAL required")
+            if rec["status"] in FORBIDDEN_STATES:
+                raise PermissionError("LIVE machine states forbidden")
+            release_hash = self._release_hash(rec)
+            if expected_release_hash and expected_release_hash != release_hash:
+                raise PermissionError("approval for release A cannot authorize release B")
+            rec["status"] = "APPROVED_FOR_MANUAL_RELEASE"
+            rec["approvedBy"] = actor
+            rec["approvedAt"] = _now()
+            rec["releaseHash"] = release_hash
+            rec["approvedReleaseHash"] = rec["releaseHash"]
+            rec["approvalAuditHash"] = audit_hash or stable_hash(
+                {"actor": actor, "releaseId": release_id, "releaseHash": rec["releaseHash"], "at": rec["approvedAt"]}
+            )
+            rec["immutable"] = True
+            rec["frozenCost"] = self._freeze_cost(rec["snapshot"])
+            rec["equalsLiveCnc"] = False
+            rec["liveMachineControl"] = False
             emit(
                 self,
-                "release.stale",
+                "release.approve",
                 tenant_id=rec["tenantId"],
                 aggregate_type="ManufacturingRelease",
                 aggregate_id=rec["releaseId"],
-                actor="system",
-                payload={"status": "STALE"},
+                actor=actor,
+                payload={"status": rec["status"], "approvedReleaseHash": rec.get("approvedReleaseHash")},
                 release_hash=rec.get("releaseHash"),
-                semantic_key=f"{rec['tenantId']}::rel-stale::{rec['releaseId']}",
+                semantic_key=f"{rec['tenantId']}::rel-approve::{rec['releaseId']}",
             )
-        return rec
+            return rec
+
+    def release_for_manual_execution(self, release_id: str, *, actor: str) -> dict[str, Any]:
+        with self._lock, self.storage_lock():
+            rec = self.releases[release_id]
+            if rec["status"] != "APPROVED_FOR_MANUAL_RELEASE":
+                raise PermissionError(rec["status"])
+            if rec.get("stale"):
+                raise PermissionError("stale release cannot execute")
+            rec["status"] = "RELEASED_FOR_MANUAL_EXECUTION"
+            rec["releasedAt"] = _now()
+            rec["releasedBy"] = actor
+            rec["liveMachineControl"] = False
+            emit(
+                self,
+                "release.release_for_manual_execution",
+                tenant_id=rec["tenantId"],
+                aggregate_type="ManufacturingRelease",
+                aggregate_id=rec["releaseId"],
+                actor=actor,
+                payload={"status": rec["status"]},
+                release_hash=rec.get("releaseHash"),
+                semantic_key=f"{rec['tenantId']}::rel-exec::{rec['releaseId']}",
+            )
+            return rec
+
+    def cancel(self, release_id: str, *, actor: str) -> dict[str, Any]:
+        with self._lock, self.storage_lock():
+            rec = self.releases[release_id]
+            rec["status"] = "CANCELLED"
+            rec["cancelledBy"] = actor
+            rec["cancelledAt"] = _now()
+            rec["immutable"] = True
+            emit(
+                self,
+                "release.cancel",
+                tenant_id=rec["tenantId"],
+                aggregate_type="ManufacturingRelease",
+                aggregate_id=rec["releaseId"],
+                actor=actor,
+                payload={"status": "CANCELLED"},
+                release_hash=rec.get("releaseHash"),
+                semantic_key=f"{rec['tenantId']}::rel-cancel::{rec['releaseId']}",
+            )
+            return rec
+
+    def refresh_stale(self, release_id: str, current: dict[str, Any]) -> dict[str, Any]:
+        with self._lock, self.storage_lock():
+            rec = self.releases[release_id]
+            bound = rec.get("hashes") or {}
+            now_hashes = _bound_hashes(current if "engineeringHash" in current else product_snapshot(current, family=rec.get("productFamily")))
+            stale = False
+            for key in HASH_KEYS:
+                if bound.get(key) and now_hashes.get(key) and str(bound[key]) != str(now_hashes[key]):
+                    stale = True
+            if stale:
+                rec = dict(rec)
+                rec["stale"] = True
+                rec["status"] = "STALE"
+                rec["staleReason"] = "upstream engineering/BOM/material/nesting/packaging/cost-policy hash changed"
+                rec["staleAt"] = _now()
+                self.releases[release_id] = rec
+                emit(
+                    self,
+                    "release.stale",
+                    tenant_id=rec["tenantId"],
+                    aggregate_type="ManufacturingRelease",
+                    aggregate_id=rec["releaseId"],
+                    actor="system",
+                    payload={"status": "STALE"},
+                    release_hash=rec.get("releaseHash"),
+                    semantic_key=f"{rec['tenantId']}::rel-stale::{rec['releaseId']}",
+                )
+            return rec
 
     def is_stale(self, release_id: str, current: dict[str, Any]) -> bool:
         return bool(self.refresh_stale(release_id, current).get("stale"))
@@ -398,26 +413,27 @@ class ManufacturingReleaseService:
         return {"changed": changed, "unchanged": [k for k in keys if k not in changed]}
 
     def supersede(self, release_id: str, new_snap: dict[str, Any], *, actor: str, tenant_id: str) -> dict[str, Any]:
-        old = self.releases[release_id]
-        new = self.create(new_snap, tenant_id=tenant_id, created_by=actor, idempotency_key=f"{tenant_id}:supersede:{new_id()}")
-        old["status"] = "SUPERSEDED"
-        old["stale"] = True
-        old["supersededBy"] = new["releaseId"]
-        old["supersededAt"] = _now()
-        new["supersedes"] = old["releaseId"]
-        new["supersedesHash"] = old.get("releaseHash")
-        emit(
-            self,
-            "release.supersede",
-            tenant_id=tenant_id,
-            aggregate_type="ManufacturingRelease",
-            aggregate_id=old["releaseId"],
-            actor=actor,
-            payload={"supersededBy": new["releaseId"]},
-            release_hash=old.get("releaseHash"),
-            semantic_key=f"{tenant_id}::rel-supersede::{old['releaseId']}::{new['releaseId']}",
-        )
-        return {"old": old, "new": new, "diff": self.diff(old, new)}
+        with self._lock, self.storage_lock():
+            old = self.releases[release_id]
+            new = self.create(new_snap, tenant_id=tenant_id, created_by=actor, idempotency_key=f"{tenant_id}:supersede:{new_id()}")
+            old["status"] = "SUPERSEDED"
+            old["stale"] = True
+            old["supersededBy"] = new["releaseId"]
+            old["supersededAt"] = _now()
+            new["supersedes"] = old["releaseId"]
+            new["supersedesHash"] = old.get("releaseHash")
+            emit(
+                self,
+                "release.supersede",
+                tenant_id=tenant_id,
+                aggregate_type="ManufacturingRelease",
+                aggregate_id=old["releaseId"],
+                actor=actor,
+                payload={"supersededBy": new["releaseId"]},
+                release_hash=old.get("releaseHash"),
+                semantic_key=f"{tenant_id}::rel-supersede::{old['releaseId']}::{new['releaseId']}",
+            )
+            return {"old": old, "new": new, "diff": self.diff(old, new)}
 
     def packet(self, release_id: str) -> dict[str, str]:
         if release_id not in self.packets:

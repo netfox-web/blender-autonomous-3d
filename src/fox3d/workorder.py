@@ -6,7 +6,7 @@ Binds to ManufacturingRelease.releaseHash. Reuses MaterialLot / RemnantStore.
 from __future__ import annotations
 
 import threading
-from contextlib import nullcontext
+from contextlib import AbstractContextManager, nullcontext
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -18,6 +18,7 @@ from fox3d.journal import emit
 from fox3d.mfg_release import FAMILY_STEPS
 from fox3d.operator import require_confirm
 from fox3d.qc import plan_for_family, plan_hash
+from fox3d.storelock import process_lock
 
 WO_STATES = (
     "DRAFT",
@@ -89,21 +90,28 @@ class WorkOrderService:
         self._lock = threading.RLock()
         self.load()
 
+    def storage_lock(self) -> AbstractContextManager[None]:
+        if not self.root:
+            return nullcontext()
+        return process_lock(self.root / "workorders.lock")
+
     def load(self) -> None:
         if not self.root:
             return
-        payload = read_json(self.root / "workorders.json") or {}
-        self.orders = {r["workOrderId"]: r for r in payload.get("orders") or []}
-        self._idem = dict(payload.get("idem") or {})
-        self.operations = list(payload.get("operations") or [])
+        with self._lock, self.storage_lock():
+            payload = read_json(self.root / "workorders.json") or {}
+            self.orders = {r["workOrderId"]: r for r in payload.get("orders") or []}
+            self._idem = dict(payload.get("idem") or {})
+            self.operations = list(payload.get("operations") or [])
 
     def persist(self) -> None:
         if not self.root:
             return
-        atomic_write_json(
-            self.root / "workorders.json",
-            {"orders": list(self.orders.values()), "idem": self._idem, "operations": self.operations},
-        )
+        with self._lock, self.storage_lock():
+            atomic_write_json(
+                self.root / "workorders.json",
+                {"orders": list(self.orders.values()), "idem": self._idem, "operations": self.operations},
+            )
 
     def bind_qc(self, qc: Any) -> None:
         self.qc = qc
@@ -741,6 +749,7 @@ class WorkOrderService:
             self.dispatcher._lock if self.dispatcher is not None else nullcontext(),
             self._lock,
             self.logistics._lock if self.logistics is not None else nullcontext(),
+            self.storage_lock(),
         ):
             rec = self._require(work_order_id, tenant_id=None)
             if rec["state"] in TERMINAL:
@@ -763,6 +772,7 @@ class WorkOrderService:
             self.dispatcher._lock if self.dispatcher is not None else nullcontext(),
             self._lock,
             self.logistics._lock if self.logistics is not None else nullcontext(),
+            self.storage_lock(),
         ):
             if self.qc is not None:
                 self.qc.recover_pending()
