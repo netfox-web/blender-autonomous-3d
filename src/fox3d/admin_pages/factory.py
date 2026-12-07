@@ -8,6 +8,7 @@ from typing import Any
 from fastapi import APIRouter, Header, HTTPException
 
 from fox3d.admin_pages import page_response
+from fox3d.safety import _positive_finite_dimension
 
 FEATURES: dict[str, str] = {
     "factory": "/admin/factory",
@@ -30,6 +31,12 @@ def _require_tenant(x_tenant_id: str | None) -> str:
     if not x_tenant_id or not x_tenant_id.strip():
         raise HTTPException(400, "X-Tenant-Id required")
     return x_tenant_id.strip()
+
+
+def _require_room_dimensions(space: dict[str, Any]) -> None:
+    for key in ("width", "depth", "height"):
+        if _positive_finite_dimension(space.get(key)) is None:
+            raise HTTPException(422, f"無效尺寸: {key}")
 
 
 def router(provider: Callable[[], Any]) -> APIRouter:
@@ -147,5 +154,71 @@ def router(provider: Callable[[], Any]) -> APIRouter:
             "products": products,
             "revisions": revisions,
         }
+
+    @r.post("/api/pages/factory/layouts")
+    def factory_layout_preview(
+        payload: dict[str, Any],
+        x_tenant_id: str | None = Header(default=None),
+    ) -> dict[str, Any]:
+        tid = _require_tenant(x_tenant_id)
+        fac = provider().factory
+        space_id = payload.get("spaceId")
+        if space_id is not None and not isinstance(space_id, str):
+            raise HTTPException(422, "spaceId 必須是字串")
+
+        raw_space = payload.get("space")
+        space_body: dict[str, Any] | None
+        if isinstance(raw_space, dict):
+            space_body = raw_space
+        elif space_id is None:
+            space_body = {
+                k: payload.get(k)
+                for k in ("width", "depth", "height", "doors", "windows", "columns", "walls")
+                if k in payload
+            }
+        else:
+            space_body = None
+
+        if space_id is None:
+            if not isinstance(space_body, dict) or not space_body:
+                raise HTTPException(422, "空間需要寬度與深度或 spaceId")
+            if not space_body.get("walls"):
+                _require_room_dimensions(space_body)
+
+        types = payload.get("productTypes")
+        choices = fac.types.list()
+        if types is not None:
+            if not isinstance(types, list):
+                raise HTTPException(422, f"productTypes 可用值: {', '.join(sorted(choices))}")
+            for item in types:
+                if not isinstance(item, str) or item not in choices:
+                    raise HTTPException(422, f"productTypes 可用值: {', '.join(sorted(choices))}")
+
+        persist = bool(payload.get("persist"))
+        gap_raw = payload.get("gap", 20)
+        clearance_raw = payload.get("minClearance", 10)
+        try:
+            gap = float(gap_raw)  # type: ignore[arg-type]
+            min_clearance = float(clearance_raw)  # type: ignore[arg-type]
+        except (TypeError, ValueError):
+            raise HTTPException(422, "牆面配置欄位格式錯誤") from None
+        try:
+            return fac.preview_wall_layouts(
+                tenant_id=tid,
+                space_id=str(space_id) if space_id else None,
+                space_payload=space_body,
+                persist=persist,
+                wall_name=str(payload.get("wallName") or "N"),
+                product_types=types,
+                gap=gap,
+                min_clearance=min_clearance,
+                symmetric=bool(payload.get("symmetric", True)),
+            )
+        except KeyError as exc:
+            raise HTTPException(404, str(exc.args[0])) from exc
+        except ValueError as exc:
+            raise HTTPException(422, str(exc)) from exc
+        except TypeError:
+            raise HTTPException(422, "牆面配置欄位格式錯誤") from None
 
     return r
