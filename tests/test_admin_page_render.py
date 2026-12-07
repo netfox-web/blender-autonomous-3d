@@ -25,13 +25,15 @@ def test_render_page_loads_shell(client: TestClient) -> None:
     assert "/admin/recipes/assets/fox3d-shell.css" in res.text
     assert "/admin/pages/assets/render.js" in res.text
     assert "/admin/pages/assets/render-media.js" in res.text
+    assert "/admin/pages/assets/render-studio.js" in res.text
     assert "/admin/pages/assets/render.css" in res.text
     assert 'id="twins"' in res.text
     assert 'id="media-plans"' in res.text
+    assert 'id="studio-recipes"' in res.text
 
 
 def test_render_page_assets(client: TestClient) -> None:
-    for name in ("render.js", "render-media.js", "render.css"):
+    for name in ("render.js", "render-media.js", "render-studio.js", "render.css"):
         res = client.get(f"/admin/pages/assets/{name}")
         assert res.status_code == 200 and res.content
 
