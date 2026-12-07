@@ -1247,17 +1247,6 @@ class PrototypeFactory:
                 and (qty is None or int(row.get("quantity") or 0) == qty)
             ]
             rec = sorted(matches, key=lambda row: str(row.get("createdAt") or row.get("planId") or ""))[0] if matches else None
-        elif kind == "eco-accept" and len(parts) >= 4:
-            cid, from_hash = parts[2], parts[3]
-            matches = [
-                row
-                for row in self.ecos.values()
-                if row.get("tenantId") == tenant
-                and row.get("candidateId") == cid
-                and str(row.get("fromEngineeringHash") or "") == from_hash
-                and row.get("status") in {"ACCEPTED", "ACCEPTED_NON_ENGINEERING"}
-            ]
-            rec = sorted(matches, key=lambda row: str(row.get("at") or row.get("ecoId") or ""))[0] if matches else None
         return rec
 
     def _lookup_idem(self, key: str) -> dict[str, Any] | None:
@@ -2698,9 +2687,18 @@ class PrototypeFactory:
         unit = self.units[prototype_unit_id]
         self._require_tenant(unit, tenant_id)
         src = self._source_for(ident, source)
+        obs = observations or {}
+        for field in ("hardwareQty", "partCount", "packagingQty", "assemblyMinutes", "packingFit", "missingParts", "damageDefect", "engineeringHash"):
+            if field in observed and field in obs:
+                left, right = observed[field], obs[field]
+                if isinstance(left, str) and isinstance(right, str) and field != "engineeringHash":
+                    left, right = left.upper(), right.upper()
+                if left != right:
+                    raise PrototypeError("BLOCKED", f"conflicting {field} observations")
         cand = self._candidate(unit["candidateId"], tenant_id)
-        if observed.get("engineeringHash") and observed.get("engineeringHash") != unit.get("engineeringHash"):
-            raise PrototypeError("BLOCKED", "predicted vs observed engineering version mismatch")
+        for data in (observed, obs):
+            if data.get("engineeringHash") and data.get("engineeringHash") != unit.get("engineeringHash"):
+                raise PrototypeError("BLOCKED", "predicted vs observed engineering version mismatch")
         meas = self.measurements.get(unit.get("latestMeasurementId") or "")
         if meas and meas.get("engineeringHash") != unit.get("engineeringHash"):
             raise PrototypeError("BLOCKED", "predicted vs observed engineering version mismatch")
@@ -2743,8 +2741,8 @@ class PrototypeFactory:
             part_n = int(_finite_number(part_count, "partCount", allow_zero=True))
             count_ok = hardware_n == counts["hardwareQty"] and part_n == counts["partCount"]
             mismatch = not count_ok
-        claim = str(observed.get("certificationClaim") or observed.get("testStandard") or obs.get("certificationClaim") or obs.get("testStandard") or "")
-        if observed.get("certification") is True or "ISTA" in claim.upper() or "CERTIFIED" in claim.upper():
+        claims = (str(data.get(field) or "").upper() for data in (observed, obs) for field in ("certificationClaim", "testStandard"))
+        if observed.get("certification") is True or obs.get("certification") is True or any("ISTA" in claim or "CERTIFIED" in claim for claim in claims):
             report = observed.get("certifiedReport") or obs.get("certifiedReport")
             if not isinstance(report, dict) or not report.get("assetId"):
                 raise PrototypeError("BLOCKED", "ISTA/certified transit testing requires certified test report DAM")
@@ -2845,6 +2843,7 @@ class PrototypeFactory:
         decision: str,
         reason: str,
         changes: dict[str, Any] | None = None,
+        idempotency_key: str | None = None,
     ) -> dict[str, Any]:
         ident = self._identity(tenant_id=tenant_id, operator_id=operator_id, shift_id=shift_id)
         if decision not in DECISIONS:
@@ -2853,6 +2852,11 @@ class PrototypeFactory:
             raise PrototypeError("BLOCKED", "decision requires reason")
         unit = self.units[prototype_unit_id]
         self._require_tenant(unit, tenant_id)
+        decision_key = f"{tenant_id}::api-decision::{prototype_unit_id}::{idempotency_key}" if idempotency_key else None
+        if decision_key:
+            previous = self._lookup_idem(decision_key)
+            if previous is not None:
+                return previous
         meas = self.measurements.get(unit.get("latestMeasurementId") or "")
         if decision == "PASS_AS_BUILT":
             if unit["state"] in BUILD_INCOMPLETE_STATES:
@@ -2908,6 +2912,8 @@ class PrototypeFactory:
             "liveMachineControl": False,
         }
         self.decisions[body["decisionId"]] = body
+        if decision_key:
+            self._bind_idem(decision_key, body)
         self._emit(
             "prototype.decision",
             tenant_id=tenant_id,
@@ -2930,6 +2936,7 @@ class PrototypeFactory:
         accept: bool = True,
         changes: dict[str, Any] | None = None,
         classification: str = "ENGINEERING",
+        idempotency_key: str | None = None,
     ) -> dict[str, Any]:
         ident = self._identity(tenant_id=tenant_id, operator_id=operator_id, shift_id=shift_id)
         if not reason:
@@ -2943,7 +2950,16 @@ class PrototypeFactory:
             found_eco = self._lookup_idem(eco_key)
             if found_eco is not None:
                 return found_eco
-        eco_id = new_id()
+        reject_key = f"{tenant_id}::api-eco-reject::{candidate_id}::{idempotency_key}" if idempotency_key else None
+        if not accept and reject_key:
+            previous = self._lookup_idem(reject_key)
+            if previous is not None:
+                return previous
+        checkpoint_key = f"{tenant_id}::eco-checkpoint::{eco_key}"
+        checkpoint = self.api_idem.get(checkpoint_key) if accept else None
+        if old.get("state") == "SUPERSEDED" and (not checkpoint or old.get("supersededBy") != checkpoint["candidate"]["candidateId"]):
+            raise PrototypeError("BLOCKED", "candidate has been superseded")
+        eco_id = str(checkpoint["ecoId"]) if checkpoint else new_id()
         if not accept:
             body = {
                 "ecoId": eco_id,
@@ -2960,6 +2976,9 @@ class PrototypeFactory:
                 "at": _now(),
                 "truthLabel": "REAL_LOGIC",
             }
+            if reject_key:
+                body["idempotencyKey"] = reject_key
+                self._bind_idem(reject_key, body)
             self.ecos[eco_id] = body
             self._emit(
                 "prototype.eco.reject",
@@ -3075,8 +3094,15 @@ class PrototypeFactory:
             "createdAt": _now(),
             "liveCnc": False,
         }
+        if checkpoint:
+            new_cand = dict(checkpoint["candidate"])
         if new_cand["engineeringHash"] == old_hash:
             raise PrototypeError("BLOCKED", "no-op engineering ECO rejects")
+        if not checkpoint:
+            # Persist the exact external write before touching the portfolio store,
+            # so a retry after a crash reuses the same candidate and ECO IDs.
+            self.api_idem[checkpoint_key] = {"ecoId": eco_id, "candidate": new_cand}
+            self.persist()
         self.platform.portfolio.candidates[new_cand["candidateId"]] = new_cand
         old["state"] = "SUPERSEDED"
         old["supersededBy"] = new_cand["candidateId"]
