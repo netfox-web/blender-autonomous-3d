@@ -65,6 +65,7 @@
       showBanner(`已切換租戶：${next}`);
     }
     updateTenantHint();
+    document.dispatchEvent(new CustomEvent('render-tenant-committed', { detail: activeTenant }));
     return changed;
   }
 
@@ -534,6 +535,7 @@
 
   async function selectTwin(twinId, quiet) {
     state.selectedTwinId = twinId;
+    document.dispatchEvent(new CustomEvent('render-twin-selected', { detail: { twinId, tenant: activeTenant } }));
     document.querySelectorAll('#rd-twins-body tr').forEach((r) => {
       r.classList.toggle('sel', r.dataset.twin === twinId);
     });

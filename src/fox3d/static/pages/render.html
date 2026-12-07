@@ -8,6 +8,7 @@
   <link rel="stylesheet" href="/admin/pages/assets/render.css">
   <script defer src="/admin/recipes/assets/fox3d-shell.js"></script>
   <script defer src="/admin/pages/assets/render.js"></script>
+  <script defer src="/admin/pages/assets/render-media.js"></script>
 </head>
 <body>
   <main class="rd">
@@ -200,6 +201,78 @@
           </div>
         </div>
       </div>
+    </section>
+
+    <section class="rd-section" id="media-plans" aria-labelledby="rd-media-title">
+      <h2 id="rd-media-title">數位分身媒體計畫</h2>
+      <p class="rd-hint">針對既有數位分身建立合成資料集（MOCK）、AR 佔位（STUB，USDZ 預留）或組裝順序計畫（PLAN，不產影片）。非模擬環境回傳 BLOCKED 且不執行算圖。</p>
+
+      <p id="rd-media-status" class="rd-banner" role="status" aria-live="polite" hidden></p>
+
+      <div class="rd-split">
+        <div class="rd-panel">
+          <div class="rd-panel-head">
+            <h3>媒體計畫列表</h3>
+            <button type="button" id="rd-media-refresh" class="rd-btn">重新整理媒體計畫</button>
+          </div>
+          <div id="rd-media-loading" class="rd-muted">載入中…</div>
+          <div id="rd-media-empty" class="rd-muted" hidden>目前沒有媒體計畫。</div>
+          <div id="rd-media-error" class="rd-error" hidden></div>
+          <div class="rd-scroll">
+            <table id="rd-media-table" class="rd-table" hidden>
+              <thead>
+                <tr>
+                  <th>編號</th>
+                  <th>分身</th>
+                  <th>類型</th>
+                  <th>狀態標記</th>
+                  <th>建立時間</th>
+                </tr>
+              </thead>
+              <tbody id="rd-media-body"></tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="rd-panel" id="rd-media-detail-panel">
+          <h3>媒體計畫明細</h3>
+          <p id="rd-media-detail-empty" class="rd-muted">點選左側一列查看明細。</p>
+          <div id="rd-media-detail-meta" class="rd-media-meta" hidden></div>
+          <pre id="rd-media-detail" class="rd-json" hidden></pre>
+        </div>
+      </div>
+
+      <details class="rd-form-block" open>
+        <summary>建立媒體計畫（合成資料／AR 佔位／組裝順序，不含生成影片）</summary>
+        <form id="rd-form-media" class="rd-form">
+          <label>分身編號（twinId）
+            <input id="rd-media-twin" name="twinId" required placeholder="請點選上方分身或輸入 twinId" spellcheck="false">
+          </label>
+          <label>計畫類型（kind）
+            <select id="rd-media-kind" name="kind">
+              <option value="SYNTHETIC_DATASET">SYNTHETIC_DATASET（合成資料 · MOCK）</option>
+              <option value="AR_STUB">AR_STUB（AR 佔位 · STUB / USDZ 預留）</option>
+              <option value="ASSEMBLY_PLAN">ASSEMBLY_PLAN（組裝順序 · PLAN / 不產影片）</option>
+            </select>
+          </label>
+          <label>冪等鍵（idempotencyKey）
+            <input id="rd-media-idem" name="idempotencyKey" placeholder="留空將自動產生並支援重試" spellcheck="false">
+          </label>
+          <button type="submit" id="rd-media-submit" class="rd-btn rd-btn-primary">建立媒體計畫</button>
+        </form>
+      </details>
+
+      <dialog id="rd-confirm-media" class="rd-confirm-dialog" aria-labelledby="rd-confirm-media-title">
+        <div class="rd-confirm-card">
+          <h3 id="rd-confirm-media-title">確認建立媒體計畫</h3>
+          <p id="rd-confirm-media-text"></p>
+          <pre id="rd-confirm-media-snap" class="rd-snap"></pre>
+          <div class="rd-actions">
+            <button type="button" id="rd-confirm-media-yes" class="rd-btn rd-btn-primary">確認</button>
+            <button type="button" id="rd-confirm-media-no" class="rd-btn">取消</button>
+          </div>
+        </div>
+      </dialog>
     </section>
   </main>
 </body>

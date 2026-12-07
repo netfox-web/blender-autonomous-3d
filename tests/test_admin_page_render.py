@@ -24,12 +24,14 @@ def test_render_page_loads_shell(client: TestClient) -> None:
     assert "/admin/recipes/assets/fox3d-shell.js" in res.text
     assert "/admin/recipes/assets/fox3d-shell.css" in res.text
     assert "/admin/pages/assets/render.js" in res.text
+    assert "/admin/pages/assets/render-media.js" in res.text
     assert "/admin/pages/assets/render.css" in res.text
     assert 'id="twins"' in res.text
+    assert 'id="media-plans"' in res.text
 
 
 def test_render_page_assets(client: TestClient) -> None:
-    for name in ("render.js", "render.css"):
+    for name in ("render.js", "render-media.js", "render.css"):
         res = client.get(f"/admin/pages/assets/{name}")
         assert res.status_code == 200 and res.content
 
@@ -223,3 +225,20 @@ def test_render_page_shows_video_qa_and_blocked_reason_as_text(client: TestClien
     assert "cellText(blockedReasonOf(j))" in js
     assert "indexOf('BLOCKED_')" in js
     assert ".innerHTML" not in js
+
+
+def test_render_media_js_guards_truth_labels_and_confirm_lock() -> None:
+    from pathlib import Path
+
+    js = (Path(__file__).resolve().parents[1] / "src" / "fox3d" / "static" / "pages" / "render-media.js").read_text(
+        encoding="utf-8"
+    )
+    assert ".innerHTML" not in js and "innerHTML =" not in js
+    assert "tenantId:" not in js
+    assert "dialog.returnValue = ''" in js
+    assert "dialog.showModal()" in js
+    assert "withPostLock" in js and "postLock" in js
+    for token in ("'MOCK'", "'BLOCKED'", "'STUB'", "'PLAN'"):
+        assert token in js
+    for cls in ("st-mock", "st-blocked", "st-stub", "st-plan"):
+        assert cls in js

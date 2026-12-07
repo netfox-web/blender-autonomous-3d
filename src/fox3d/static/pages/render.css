@@ -13,6 +13,10 @@
   --code: #f1f4f2;
   --mock: #2f5b93;
   --mock-soft: #e7eef8;
+  --stub: #6b3fa0;
+  --stub-soft: #f2eafb;
+  --plan: #0e6f73;
+  --plan-soft: #e2f3f4;
 }
 @media (prefers-color-scheme: dark) {
   :root:not([data-theme="light"]) {
@@ -30,6 +34,10 @@
     --code: #101a16;
     --mock: #8fb4ea;
     --mock-soft: #1b2a40;
+    --stub: #c5a3f5;
+    --stub-soft: #2c1e40;
+    --plan: #5ad0d5;
+    --plan-soft: #153336;
     color-scheme: dark;
   }
 }
@@ -48,6 +56,10 @@
   --code: #101a16;
   --mock: #8fb4ea;
   --mock-soft: #1b2a40;
+  --stub: #c5a3f5;
+  --stub-soft: #2c1e40;
+  --plan: #5ad0d5;
+  --plan-soft: #153336;
   color-scheme: dark;
 }
 * {
@@ -272,6 +284,8 @@ body {
 }
 .st-mock,
 .st-blocked,
+.st-stub,
+.st-plan,
 .st-partial {
   display: inline-block;
   font-size: 11px;
@@ -287,9 +301,54 @@ body {
   background: var(--warn-soft);
   color: var(--warn);
 }
+.st-stub {
+  background: var(--stub-soft);
+  color: var(--stub);
+}
+.st-plan {
+  background: var(--plan-soft);
+  color: var(--plan);
+}
 .st-partial {
   background: var(--err-soft);
   color: var(--err);
+}
+.rd-panel-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+.rd-panel-head h3 {
+  margin: 0;
+}
+.rd-media-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 8px;
+  font-size: 13px;
+  overflow-wrap: anywhere;
+}
+.rd-confirm-dialog {
+  padding: 0;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--card);
+  color: var(--fg);
+  max-width: min(480px, calc(100vw - 32px));
+  width: 100%;
+  overflow-wrap: anywhere;
+}
+.rd-confirm-dialog::backdrop {
+  background: rgba(0, 0, 0, 0.35);
+}
+.rd-confirm-dialog .rd-confirm-card {
+  border: 0;
+  max-width: none;
 }
 .rd-confirm {
   position: fixed;
