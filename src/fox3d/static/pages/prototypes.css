@@ -72,3 +72,9 @@ body {
 .proto-dialog { border: 1px solid var(--line); border-radius: 10px; padding: 1rem; max-width: 28rem; }
 .proto-dialog-actions { display: flex; justify-content: flex-end; gap: 0.5rem; margin-top: 0.75rem; }
 .tag-fixture { color: var(--warn); font-weight: 600; }
+.ops-fields, .ops-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 16rem), 1fr)); gap: 1rem; min-width: 0; }
+.ops-grid section, .ops-fields label { min-width: 0; }
+.ops-grid label { display: block; margin: .5rem 0; }
+.ops-grid input, .ops-grid select, .ops-grid textarea, .ops-fields input, .ops-fields select { box-sizing: border-box; max-width: 100%; width: 100%; }
+.ops-grid textarea { min-height: 5rem; }
+#ops-summary, #ops-result { white-space: pre-wrap; overflow-wrap: anywhere; }
