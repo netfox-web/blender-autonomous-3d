@@ -2744,7 +2744,7 @@ class PrototypeFactory:
             count_ok = hardware_n == counts["hardwareQty"] and part_n == counts["partCount"]
             mismatch = not count_ok
         claim = str(observed.get("certificationClaim") or observed.get("testStandard") or obs.get("certificationClaim") or obs.get("testStandard") or "")
-        if observed.get("certification") is True or "ISTA" in claim.upper() or "CERTIFIED" in claim.upper():
+        if observed.get("certification") is True or obs.get("certification") is True or "ISTA" in claim.upper() or "CERTIFIED" in claim.upper():
             report = observed.get("certifiedReport") or obs.get("certifiedReport")
             if not isinstance(report, dict) or not report.get("assetId"):
                 raise PrototypeError("BLOCKED", "ISTA/certified transit testing requires certified test report DAM")
@@ -2938,6 +2938,7 @@ class PrototypeFactory:
         accept: bool = True,
         changes: dict[str, Any] | None = None,
         classification: str = "ENGINEERING",
+        idempotency_key: str | None = None,
     ) -> dict[str, Any]:
         ident = self._identity(tenant_id=tenant_id, operator_id=operator_id, shift_id=shift_id)
         if not reason:
@@ -2951,6 +2952,11 @@ class PrototypeFactory:
             found_eco = self._lookup_idem(eco_key)
             if found_eco is not None:
                 return found_eco
+        reject_key = f"{tenant_id}::api-eco-reject::{candidate_id}::{idempotency_key}" if idempotency_key else None
+        if not accept and reject_key:
+            previous = self._lookup_idem(reject_key)
+            if previous is not None:
+                return previous
         checkpoint_key = f"{tenant_id}::eco-checkpoint::{eco_key}"
         checkpoint = self.api_idem.get(checkpoint_key) if accept else None
         eco_id = str(checkpoint["ecoId"]) if checkpoint else new_id()
@@ -2970,6 +2976,9 @@ class PrototypeFactory:
                 "at": _now(),
                 "truthLabel": "REAL_LOGIC",
             }
+            if reject_key:
+                body["idempotencyKey"] = reject_key
+                self._bind_idem(reject_key, body)
             self.ecos[eco_id] = body
             self._emit(
                 "prototype.eco.reject",

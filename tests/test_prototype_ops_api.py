@@ -35,7 +35,7 @@ def test_operations_and_tenant_isolation(tmp_path):
     other_operator, other_shift, _, _ = _ops(plat, tenant='pb')
     assert client.post(cost_url, headers=headers, json={**cost, 'operatorId': other_operator['operatorId'], 'shiftId': other_shift['shiftId']}).status_code == 404
     assert client.post(cost_url, headers=headers, json={**cost, 'currency': []}).status_code == 422
-    assert client.post(cost_url, headers=headers, json={**cost, 'components': {'engineeringHash': 'stale'}}).status_code != 200
+    assert client.post(cost_url, headers=headers, json={**cost, 'idempotencyKey': 'stale', 'components': {'engineeringHash': 'stale'}}).status_code != 200
     assert client.post(cost_url, headers=headers, json={**cost, 'remnantReturnId': 'missing'}).status_code == 404
     pack_url = f'/api/prototypes/units/{uid}/packaging-checklists'
     cand = plat.portfolio.candidates[cid]
@@ -52,7 +52,13 @@ def test_operations_and_tenant_isolation(tmp_path):
     assert client.post(pack_url, headers=headers, json={**pack, 'source': 'IMPORTED'}).status_code == 409
     assert client.get(f'/api/prototypes/units/{uid}', headers=headers).json()['state'] == 'HOLD'
     assert client.post(pack_url, headers=other, json=pack).status_code == 404
-    assert client.post(pack_url, headers=headers, json={**pack, 'observed': {**observed, 'certificationClaim': 'ISTA'}}).status_code != 200
+    missing = _pack_obs(plat, cand)
+    del missing['hardwareQty']
+    missing_result = client.post(pack_url, headers=headers, json={**pack, 'idempotencyKey': 'missing', 'observed': missing})
+    assert missing_result.status_code == 200 and missing_result.json()['ok'] is False
+    assert client.get(f'/api/prototypes/units/{uid}', headers=headers).json()['state'] == 'HOLD'
+    assert client.post(pack_url, headers=headers, json={**pack, 'idempotencyKey': 'ista', 'observed': {**observed, 'certificationClaim': 'ISTA'}}).status_code != 200
+    assert client.post(pack_url, headers=headers, json={**pack, 'idempotencyKey': 'cert', 'observations': {'certification': True}}).status_code != 200
     decision_url = f'/api/prototypes/units/{uid}/decisions'
     decision = {**base, 'idempotencyKey': 'decision', 'decision': 'SCRAP_UNIT', 'reason': 'damaged'}
     with ThreadPoolExecutor(max_workers=2) as pool:
@@ -126,3 +132,25 @@ def test_eco_recovers_after_portfolio_write(tmp_path, monkeypatch):
     assert result.status_code == 200
     assert result.json()['newCandidateId'] == first_id
     assert len([c for c in plat.portfolio.candidates.values() if c.get('ecoOf') == cid]) == 1
+
+
+def test_rejected_eco_recovers_after_record_write(tmp_path, monkeypatch):
+    plat = Platform(root=tmp_path / 'live', mock_blender=True)
+    ctx = _portfolio_setup(plat)
+    client = TestClient(create_app(plat), raise_server_exceptions=False)
+    cid = ctx['selection']['candidateId']
+    url = f'/api/prototypes/candidates/{cid}/ecos'
+    body = {'operatorId': ctx['fixture']['operatorId'], 'shiftId': ctx['shift']['shiftId'], 'idempotencyKey': 'reject', 'reason': 'declined', 'accept': False}
+    emit = plat.prototype._emit
+
+    def interrupted(event, **kwargs):
+        emit(event, **kwargs)
+        if event == 'prototype.eco.reject':
+            raise RuntimeError('simulated interruption')
+
+    monkeypatch.setattr(plat.prototype, '_emit', interrupted)
+    assert client.post(url, headers={'X-Tenant-Id': 'pa'}, json=body).status_code == 500
+    monkeypatch.setattr(plat.prototype, '_emit', emit)
+    result = client.post(url, headers={'X-Tenant-Id': 'pa'}, json=body)
+    assert result.status_code == 200 and result.json()['status'] == 'REJECTED'
+    assert len(plat.prototype.ecos) == 1

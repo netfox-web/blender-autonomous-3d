@@ -697,7 +697,7 @@ def prototype_router(provider: Callable[[], Any]) -> APIRouter:
         return _idem_run(pf, tenant_id=tid, scope=f"eco::{candidate_id}", idem_key=idem, sig=_idem_sig(body),
             durable_intent=True,
             action=lambda: pf.create_eco(candidate_id, tenant_id=tid, operator_id=op, shift_id=shift,
-                reason=reason, classification=classification, changes=changes, accept=accept))
+                reason=reason, classification=classification, changes=changes, accept=accept, idempotency_key=idem))
 
     @router.get("/ecos")
     def list_ecos(offset: int = Query(0, ge=0), limit: int = Query(100, ge=1, le=100),
