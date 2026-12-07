@@ -213,9 +213,17 @@
     if (body) body.textContent = '';
 
     try {
-      const data = await api(INTEL_URL, { tenant: activeTenant });
-      if (gen !== listGeneration) return;
-      const items = data.items || [];
+      const tenant = activeTenant;
+      const items = [];
+      let offset = 0;
+      while (true) {
+        const data = await api(`${INTEL_URL}?limit=100&offset=${offset}`, { tenant });
+        if (gen !== listGeneration) return;
+        const page = data.items || [];
+        items.push(...page);
+        offset += page.length;
+        if (!page.length || offset >= data.total) break;
+      }
       if (loading) loading.hidden = true;
       if (!items.length) {
         if (empty) empty.hidden = false;
@@ -272,8 +280,8 @@
     return out;
   }
 
-  function makeIdempotencyKey(scope) {
-    const attemptKey = JSON.stringify([activeTenant, scope]);
+  function makeIdempotencyKey(scope, input) {
+    const attemptKey = JSON.stringify([activeTenant, scope, input]);
     if (!autoKeys.has(attemptKey)) {
       const rand =
         typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
@@ -282,6 +290,11 @@
       autoKeys.set(attemptKey, rand);
     }
     return autoKeys.get(attemptKey);
+  }
+
+  function finishAttempt(tenant, scope, input, key) {
+    const attemptKey = JSON.stringify([tenant, scope, input]);
+    if (autoKeys.get(attemptKey) === key) autoKeys.delete(attemptKey);
   }
 
   function closeConfirm() {
@@ -329,8 +342,8 @@
     if (!dialog) return;
     const fields = fieldsOf(fieldIds);
     $('rd-confirm-studio-text').textContent = message;
-    $('rd-confirm-studio-snap').textContent = pretty(snapshot);
-    pendingConfirm = { snapshot, fields, trigger, returnFocus: document.activeElement, onYes };
+    $('rd-confirm-studio-snap').textContent = pretty({ tenant: activeTenant, ...snapshot });
+    pendingConfirm = { snapshot, tenant: activeTenant, fields, trigger, returnFocus: document.activeElement, onYes };
     lockFields(fields, true);
     dialog.returnValue = '';
     dialog.showModal();
@@ -349,7 +362,7 @@
       if (!p || postLock) return;
       const trigger = p.trigger;
       closeConfirm();
-      withPostLock(trigger, yesBtn, () => p.onYes(p.snapshot));
+      withPostLock(trigger, yesBtn, () => p.onYes(p.snapshot, p.tenant));
     });
 
     noBtn.addEventListener('click', () => closeConfirm());
@@ -398,14 +411,15 @@
           camera: $('rd-studio-camera').value,
           lighting: $('rd-studio-lighting').value,
         };
-        openConfirm('確認編譯場景 DSL？', snapshot, ['rd-studio-compile-twin'], compileBtn, async (snap) => {
+        openConfirm('確認編譯場景 DSL？', snapshot, ['rd-studio-compile-twin'], compileBtn, async (snap, tenant) => {
           showStatus('');
           try {
             const out = await api(COMPILE_URL, {
               method: 'POST',
-              tenant: activeTenant,
+              tenant,
               body: JSON.stringify(snap),
             });
+            if (tenant !== activeTenant) return;
             const pre = $('rd-studio-compile-out');
             if (pre) {
               pre.hidden = false;
@@ -413,6 +427,7 @@
             }
             showStatus('場景 DSL 編譯完成');
           } catch (e) {
+            if (tenant !== activeTenant) return;
             showStatus(failureText(e), true);
           }
         });
@@ -431,16 +446,18 @@
         }
         const twinId = $('rd-studio-material-twin').value.trim();
         let idem = $('rd-studio-material-idem').value.trim();
-        if (!idem) idem = makeIdempotencyKey('material');
+        if (!idem) idem = makeIdempotencyKey('material', { twinId, images });
         const snapshot = { twinId, images, idempotencyKey: idem };
-        openConfirm('確認建立實驗材質 Recipe？', snapshot, ['rd-studio-material-twin', 'rd-studio-images', 'rd-studio-material-idem'], materialBtn, async (snap) => {
+        openConfirm('確認建立實驗材質 Recipe？', snapshot, ['rd-studio-material-twin', 'rd-studio-images', 'rd-studio-material-idem'], materialBtn, async (snap, tenant) => {
           showStatus('');
           try {
             const out = await api(MATERIAL_URL, {
               method: 'POST',
-              tenant: activeTenant,
+              tenant,
               body: JSON.stringify({ ...snap, metadata: {} }),
             });
+            finishAttempt(tenant, 'material', { twinId: snap.twinId, images: snap.images }, snap.idempotencyKey);
+            if (tenant !== activeTenant) return;
             if (out.overwroteTwin) {
               showStatus('錯誤：不得覆寫官方數位分身', true);
               return;
@@ -448,6 +465,7 @@
             showStatus(`已建立實驗材質 Recipe：${out.recipeId || ''}`);
             await loadRecipes();
           } catch (e) {
+            if (tenant !== activeTenant) return;
             showStatus(failureText(e), true);
           }
         });
@@ -459,16 +477,18 @@
         ev.preventDefault();
         const gpuIdle = $('rd-studio-gpu-idle').checked;
         let idem = $('rd-studio-research-idem').value.trim();
-        if (!idem) idem = makeIdempotencyKey('research');
+        if (!idem) idem = makeIdempotencyKey('research', { gpuIdle });
         const snapshot = { gpuIdle, idempotencyKey: idem };
-        openConfirm('確認執行離線 Recipe 研究？', snapshot, ['rd-studio-gpu-idle', 'rd-studio-research-idem'], researchBtn, async (snap) => {
+        openConfirm('確認執行離線 Recipe 研究？', snapshot, ['rd-studio-gpu-idle', 'rd-studio-research-idem'], researchBtn, async (snap, tenant) => {
           showStatus('');
           try {
             const out = await api(RESEARCH_URL, {
               method: 'POST',
-              tenant: activeTenant,
+              tenant,
               body: JSON.stringify(snap),
             });
+            finishAttempt(tenant, 'research', { gpuIdle: snap.gpuIdle }, snap.idempotencyKey);
+            if (tenant !== activeTenant) return;
             if (isBlockedResearch(out)) {
               showStatus(`已封鎖：${out.blockedReason || 'GPU 未閒置'}`, 'blocked');
               return;
@@ -476,6 +496,7 @@
             showStatus(`離線研究完成，建立 ${out.createdCount || 0} 筆 Recipe`);
             await loadRecipes();
           } catch (e) {
+            if (tenant !== activeTenant) return;
             showStatus(failureText(e), true);
           }
         });
@@ -486,17 +507,19 @@
       const rid = state.selectedRecipeId;
       if (!rid) return;
       const snapshot = { recipeId: rid, to: toStatus };
-      openConfirm(`確認晉升至 ${toStatus}？`, snapshot, [], promoteApproved, async () => {
+      openConfirm(`確認晉升至 ${toStatus}？`, snapshot, [], toStatus === 'CANDIDATE' ? promoteCandidate : promoteApproved, async (snap, tenant) => {
         showStatus('');
         try {
           await api(`/api/pages/render/recipe-research/${encodeURIComponent(rid)}/promote`, {
             method: 'POST',
-            tenant: activeTenant,
+            tenant,
             body: JSON.stringify({ to: toStatus }),
           });
+          if (tenant !== activeTenant) return;
           showStatus(`已晉升至 ${toStatus}`);
           await loadRecipes();
         } catch (e) {
+          if (tenant !== activeTenant) return;
           showStatus(failureText(e), true);
         }
       });
@@ -515,17 +538,20 @@
         if (!rid) return;
         const idem = makeIdempotencyKey(`usage-${rid}`);
         const snapshot = { recipeId: rid, idempotencyKey: idem, success: true };
-        openConfirm('確認記錄一次成功使用？', snapshot, [], recordUsage, async () => {
+        openConfirm('確認記錄一次成功使用？', snapshot, [], recordUsage, async (snap, tenant) => {
           showStatus('');
           try {
             await api(`/api/pages/render/recipe-intelligence/${encodeURIComponent(rid)}/usage`, {
               method: 'POST',
-              tenant: activeTenant,
+              tenant,
               body: JSON.stringify({ idempotencyKey: idem, success: true }),
             });
+            finishAttempt(tenant, `usage-${rid}`, undefined, idem);
+            if (tenant !== activeTenant) return;
             showStatus('已記錄使用');
             await loadRecipes();
           } catch (e) {
+            if (tenant !== activeTenant) return;
             showStatus(failureText(e), true);
           }
         });
@@ -544,6 +570,23 @@
     wireConfirmDialog();
     wireForms();
     wireRefresh();
+    document.addEventListener('render-tenant-committed', (ev) => {
+      const next = String(ev.detail || '').trim() || DEFAULT_TENANT;
+      if (next === activeTenant) return;
+      activeTenant = next;
+      if (pendingConfirm) closeConfirm();
+      listGeneration += 1;
+      resetDetail();
+      showStatus('');
+      ['rd-studio-compile-twin', 'rd-studio-material-twin', 'rd-studio-images',
+        'rd-studio-material-idem', 'rd-studio-research-idem'].forEach((id) => {
+        const input = $(id);
+        if (input) input.value = '';
+      });
+      const output = $('rd-studio-compile-out');
+      if (output) { output.textContent = ''; output.hidden = true; }
+      loadRecipes();
+    });
     loadPresets()
       .then(() => loadRecipes())
       .catch((e) => showStatus(failureText(e), true));

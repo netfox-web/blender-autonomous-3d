@@ -182,3 +182,95 @@ def test_studio_confirm_dialog_resets_return_value(admin_page: Page, admin_serve
     page.locator("#rd-confirm-studio-no").click()
     cleared = page.evaluate("() => document.getElementById('rd-confirm-studio').returnValue")
     assert cleared == ''
+
+def test_tenant_switch_pagination_and_usage_retry(admin_page: Page, admin_server: dict[str, Any]) -> None:
+    from urllib.parse import parse_qs
+
+    page = admin_page
+    calls: list[tuple[str, str]] = []
+    requests: list[dict[str, Any]] = []
+    rows = [{"recipeId": f"recipe-{i}", "type": "PRODUCT", "status": "EXPERIMENTAL", "tenantId": "tenant-b"} for i in range(105)]
+
+    def handle(route: Route) -> None:
+        req = route.request
+        path = _path(req.url)
+        if req.method == "GET" and path == PRESETS_PATH:
+            route.fulfill(json={"scenes": ["WHITE_STUDIO"], "cameras": ["HERO_SHOT"], "lighting": ["SOFTBOX"]})
+        elif req.method == "GET" and path == INTEL_PATH:
+            tenant = req.headers.get("x-tenant-id", "")
+            calls.append((tenant, req.url))
+            offset = int(parse_qs(urlparse(req.url).query).get("offset", ["0"])[0])
+            items = rows[offset:offset + 100] if tenant == "tenant-b" else []
+            route.fulfill(json={"items": items, "total": len(rows) if tenant == "tenant-b" else 0})
+        elif req.method == "POST" and path.endswith("/usage"):
+            requests.append({"tenant": req.headers.get("x-tenant-id"), **(req.post_data_json or {})})
+            if len(requests) == 1:
+                route.abort()
+            else:
+                route.fulfill(json={"usageCount": len(requests) - 1})
+        else:
+            route.continue_()
+
+    page.route("**/*", handle)
+    _goto_render(page, admin_server["base_url"])
+    page.evaluate("document.dispatchEvent(new CustomEvent('render-tenant-committed', {detail:'tenant-b'}))")
+    row = page.locator('#rd-studio-body tr[data-recipe-id="recipe-104"]')
+    expect(row).to_be_visible()
+    assert any("offset=100" in url and tenant == "tenant-b" for tenant, url in calls)
+    row.click()
+    page.locator("#rd-studio-record-usage").click()
+    expect(page.locator("#rd-confirm-studio-snap")).to_contain_text("tenant-b")
+    page.evaluate("document.dispatchEvent(new CustomEvent('render-tenant-committed', {detail:'tenant-c'}))")
+    expect(page.locator("#rd-confirm-studio")).not_to_have_attribute("open", "")
+    assert requests == []
+    page.evaluate("document.dispatchEvent(new CustomEvent('render-tenant-committed', {detail:'tenant-b'}))")
+    expect(row).to_be_visible()
+    row.click()
+    for expected in ("連線失敗", "已記錄使用", "已記錄使用"):
+        page.locator("#rd-studio-record-usage").click()
+        page.locator("#rd-confirm-studio-yes").click()
+        expect(page.locator("#rd-studio-status")).to_contain_text(expected)
+    assert [r["tenant"] for r in requests] == ["tenant-b"] * 3
+    assert requests[0]["idempotencyKey"] == requests[1]["idempotencyKey"]
+    assert requests[1]["idempotencyKey"] != requests[2]["idempotencyKey"]
+    page.evaluate("document.dispatchEvent(new CustomEvent('render-tenant-committed', {detail:'tenant-c'}))")
+    expect(page.locator("#rd-studio-detail")).to_be_hidden()
+    expect(page.locator("#rd-studio-body tr")).to_have_count(0)
+
+
+def test_material_and_research_generate_new_keys_after_success(admin_page: Page, admin_server: dict[str, Any]) -> None:
+    page = admin_page
+    posts: dict[str, list[dict[str, Any]]] = {"material": [], "research": []}
+
+    def handle(route: Route) -> None:
+        req = route.request
+        path = _path(req.url)
+        if req.method == "GET" and path == PRESETS_PATH:
+            route.fulfill(json={"scenes": ["WHITE_STUDIO"], "cameras": ["HERO_SHOT"], "lighting": ["SOFTBOX"]})
+        elif req.method == "GET" and path == INTEL_PATH:
+            route.fulfill(json={"items": [], "total": 0})
+        elif req.method == "POST" and path.endswith("/material-suggestions"):
+            posts["material"].append(req.post_data_json or {})
+            route.fulfill(json={"recipeId": "material-new"})
+        elif req.method == "POST" and path.endswith("/recipe-research/idle"):
+            posts["research"].append(req.post_data_json or {})
+            route.fulfill(json={"status": "OK", "createdCount": 1})
+        else:
+            route.continue_()
+
+    page.route("**/*", handle)
+    _goto_render(page, admin_server["base_url"])
+    page.locator("#rd-form-material").evaluate("form => form.closest('details').open = true")
+    for twin in ("twin-a", "twin-b"):
+        page.locator("#rd-studio-material-twin").fill(twin)
+        page.locator("#rd-form-material").evaluate("form => form.requestSubmit()")
+        page.locator("#rd-confirm-studio-yes").click()
+        expect(page.locator("#rd-studio-status")).to_contain_text("已建立實驗材質")
+    page.locator("#rd-form-research").evaluate("form => form.closest('details').open = true")
+    for _ in range(2):
+        page.locator("#rd-form-research").evaluate("form => form.requestSubmit()")
+        page.locator("#rd-confirm-studio-yes").click()
+        expect(page.locator("#rd-studio-status")).to_contain_text("離線研究完成")
+    for kind in ("material", "research"):
+        assert len(posts[kind]) == 2
+        assert posts[kind][0]["idempotencyKey"] != posts[kind][1]["idempotencyKey"]
