@@ -1824,6 +1824,9 @@ def create_app(platform: Platform | None = None) -> FastAPI:
     from fox3d.lifestyle_fixture_api import lifestyle_router
 
     app.include_router(lifestyle_router(platform_provider))
+    from fox3d.commerce_content_api import commerce_content_router
+
+    app.include_router(commerce_content_router(platform_provider))
     app.include_router(recipe_router(platform_provider))
     app.include_router(pilot_packing_router(platform_provider))
     app.include_router(pilot_identity_router(platform_provider))
