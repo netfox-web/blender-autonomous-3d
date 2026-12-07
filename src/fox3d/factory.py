@@ -356,6 +356,82 @@ class FurnitureFactory:
         cands = self.solver.solve(space, wall_id, **kwargs)
         return [c.model_dump(mode="json") for c in cands]
 
+    def preview_wall_layouts(
+        self,
+        *,
+        tenant_id: str,
+        space_id: str | None = None,
+        space_payload: dict[str, Any] | None = None,
+        persist: bool = False,
+        wall_name: str = "N",
+        product_types: list[str] | None = None,
+        gap: float = 20,
+        min_clearance: float = 10,
+        symmetric: bool = True,
+    ) -> dict[str, Any]:
+        """Dry-run wall layout candidates only — no quote, run, or parametric writes."""
+        self._sync_from_disk()
+        space_twin: SpaceDigitalTwin
+        persisted = False
+        ephemeral = False
+
+        if space_id:
+            with self._lock:
+                stored = self.spaces.get(str(space_id))
+            if stored is None:
+                raise KeyError(space_id)
+            if stored.tenantId != tenant_id:
+                raise KeyError(space_id)
+            space_twin = stored
+        else:
+            if not isinstance(space_payload, dict):
+                raise ValueError("space dimensions required when spaceId is omitted")
+            payload = dict(space_payload)
+            payload["tenantId"] = tenant_id
+            if persist:
+                space_twin = self.create_space(payload)
+                persisted = True
+                ephemeral = False
+            else:
+                space_twin = self.platform.spaces.ingest(payload)
+                ephemeral = True
+
+        wall = next((w for w in space_twin.walls if w.name == wall_name), None)
+        if wall is None:
+            raise ValueError(f"unknown wall: {wall_name}")
+
+        types = product_types or ["STORAGE_CABINET", "WARDROBE", "BOOKCASE"]
+        layouts = self.solver.solve(
+            space_twin,
+            wall.wallId,
+            product_types=types,
+            gap=gap,
+            min_clearance=min_clearance,
+            symmetric=symmetric,
+            count=10,
+        )
+        legal = [c for c in layouts if not c.rejected]
+        candidates: list[dict[str, Any]] = []
+        for cand in layouts:
+            violations = self.constraints.validate(space_twin, cand.placements)
+            dump = cand.model_dump(mode="json")
+            dump["violations"] = violations
+            candidates.append(dump)
+
+        return {
+            "tenantId": tenant_id,
+            "spaceId": space_twin.spaceId,
+            "spaceHash": space_twin.space_hash(),
+            "photogrammetryStatus": space_twin.photogrammetryStatus or "mock",
+            "pipelineStatus": space_twin.pipelineStatus,
+            "ephemeral": ephemeral,
+            "persisted": persisted,
+            "wallName": wall.name,
+            "wallId": wall.wallId,
+            "legalLayoutCount": len(legal),
+            "candidates": candidates,
+        }
+
     def run(
         self,
         *,
