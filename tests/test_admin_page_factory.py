@@ -39,10 +39,11 @@ def test_factory_page_and_assets_load_shared_shell(client: TestClient) -> None:
     assert "/admin/recipes/assets/fox3d-shell.js" in html
     assert "/admin/pages/assets/factory.css" in html
     assert "/admin/pages/assets/factory.js" in html
+    assert "/admin/pages/assets/factory-layout.js" in html
     assert 'id="rd"' in html
     assert "<style" not in html
 
-    for asset in ("factory.css", "factory.js"):
+    for asset in ("factory.css", "factory.js", "factory-layout.js"):
         asset_res = client.get(f"/admin/pages/assets/{asset}")
         assert asset_res.status_code == 200
         assert asset_res.content
@@ -179,6 +180,14 @@ def test_factory_js_loads_quote_list_api() -> None:
     assert "/api/factory/quotes" in js
     assert "quotesRes" in js
     assert "quotesRes.data.items" in js
+
+
+def test_factory_layout_js_uses_safe_dom_api() -> None:
+    from pathlib import Path
+
+    js = (Path(__file__).resolve().parents[1] / "src/fox3d/static/pages/factory-layout.js").read_text(encoding="utf-8")
+    assert "/api/pages/factory/layouts" in js
+    assert "innerHTML" not in js
 
 
 def test_factory_quote_list_newest_first_for_page_default(client: TestClient) -> None:

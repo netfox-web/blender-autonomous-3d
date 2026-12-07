@@ -8,6 +8,7 @@
   <link rel="stylesheet" href="/admin/pages/assets/factory.css">
   <script defer src="/admin/recipes/assets/fox3d-shell.js"></script>
   <script defer src="/admin/pages/assets/factory.js"></script>
+  <script defer src="/admin/pages/assets/factory-layout.js"></script>
 </head>
 <body>
   <main class="fc">
@@ -25,6 +26,7 @@
       <div class="fc-jumps">
         <a href="#types" class="fc-chip">商品類型清單</a>
         <a href="#space-run" class="fc-chip">輸入空間與跑報價</a>
+        <a href="#layout-preview" class="fc-chip">牆面配置預覽</a>
         <a href="#quotes" class="fc-chip">報價明細與核准</a>
         <a href="#revise" class="fc-chip">櫃體改版</a>
         <a href="#rd" class="fc-chip">商品研發產生</a>
@@ -230,6 +232,85 @@
           <div id="run-result" class="fc-result" hidden></div>
         </article>
       </div>
+    </section>
+
+    <!-- 2C. 牆面配置預覽（dry-run，不產生報價） -->
+    <section class="fc-section" id="layout-preview" aria-labelledby="h-layout-preview">
+      <div class="fc-sec-head">
+        <div>
+          <h2 id="h-layout-preview">二之一、牆面配置預覽（Dry-run）</h2>
+          <p class="fc-sub">僅求解牆面排櫃候選與門窗柱約束，不建立報價單、不寫入參數化商品。<code>POST /api/pages/factory/layouts</code></p>
+        </div>
+      </div>
+      <article class="fc-card">
+        <div class="fc-card-top">
+          <h3>預覽排櫃候選</h3>
+          <code>POST /api/pages/factory/layouts</code>
+        </div>
+        <p class="fc-note">可輸入既有 <code>spaceId</code>（只讀求解），或輸入房間尺寸（預設不寫入空間紀錄；勾選「建立空間紀錄」才會呼叫 <code>POST /api/factory/spaces</code> 同等持久化）。</p>
+
+        <form id="fc-layout-form" class="fc-form" novalidate>
+          <label>既有空間編號（選填，優先於下方尺寸）
+            <input type="text" id="ly-space-id" placeholder="留空則使用下方尺寸" spellcheck="false" autocomplete="off">
+          </label>
+          <div class="fc-row-3">
+            <label>房間寬度 (mm)
+              <input type="number" id="ly-width" value="3600" min="600" max="20000" step="10">
+            </label>
+            <label>房間深度 (mm)
+              <input type="number" id="ly-depth" value="3000" min="600" max="20000" step="10">
+            </label>
+            <label>房間高度 (mm)
+              <input type="number" id="ly-height" value="2600" min="1000" max="6000" step="10">
+            </label>
+          </div>
+          <div class="fc-row-2">
+            <label>排櫃目標牆面
+              <select id="ly-wall">
+                <option value="N">北牆 (N)</option>
+                <option value="E">東牆 (E)</option>
+                <option value="S">南牆 (S)</option>
+                <option value="W">西牆 (W)</option>
+              </select>
+            </label>
+            <label class="fc-check-inline">
+              <input type="checkbox" id="ly-persist">
+              <span>建立空間紀錄（<code>persist=true</code>）</span>
+            </label>
+          </div>
+          <fieldset class="fc-fieldset">
+            <legend>參與排櫃的商品類型</legend>
+            <div id="ly-types-checks" class="fc-check-grid"></div>
+          </fieldset>
+          <div class="fc-actions">
+            <button type="button" id="ly-prepare-btn" class="fc-btn primary">預覽牆面配置…</button>
+          </div>
+          <div id="ly-confirm-box" class="fc-confirm" hidden>
+            <p class="fc-confirm-title" id="ly-confirm-msg">請確認預覽條件：</p>
+            <div class="fc-confirm-btns">
+              <button type="button" id="ly-confirm-yes" class="fc-btn primary">確認預覽</button>
+              <button type="button" id="ly-confirm-no" class="fc-btn secondary">取消</button>
+            </div>
+          </div>
+        </form>
+
+        <div id="ly-status" class="fc-alert" hidden aria-live="polite"></div>
+        <div id="ly-result" class="fc-result" hidden></div>
+        <div class="fc-table-wrap" id="ly-candidates-wrap" hidden>
+          <table class="fc-table compact">
+            <thead>
+              <tr>
+                <th>候選</th>
+                <th>櫃數</th>
+                <th>rejected</th>
+                <th>layoutHash</th>
+                <th>原因 / 違規</th>
+              </tr>
+            </thead>
+            <tbody id="ly-candidates-tbody"></tbody>
+          </table>
+        </div>
+      </article>
     </section>
 
     <!-- 3. 看報價明細與核准 -->
