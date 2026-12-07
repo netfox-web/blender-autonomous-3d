@@ -4,9 +4,11 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from pathlib import Path
+import math
 from typing import Any, NoReturn
 
 from fastapi import APIRouter, Body, Header, HTTPException, Query
+from pydantic import ValidationError
 
 from fox3d.ids import stable_hash
 from fox3d.infra import validate_tenant_id
@@ -48,13 +50,17 @@ def _verify_shift(provider: Callable[[], Any], *, tenant_id: str, operator_id: s
     except KeyError as exc:
         raise HTTPException(403, "找不到作業員") from exc
     except PermissionError as exc:
-        raise HTTPException(403, str(exc)) from exc
+        if str(exc).startswith("tenant isolation"):
+            raise HTTPException(404, "找不到資源") from exc
+        raise HTTPException(403, "作業權限不足") from exc
     try:
         ident.get_shift(shift_id, tenant_id=tenant_id)
     except KeyError as exc:
         raise HTTPException(403, "找不到班別") from exc
     except PermissionError as exc:
-        raise HTTPException(403, str(exc)) from exc
+        if str(exc).startswith("tenant isolation"):
+            raise HTTPException(404, "找不到資源") from exc
+        raise HTTPException(403, "作業權限不足") from exc
 
 
 def _operator_shift(payload: dict[str, Any]) -> tuple[str, str]:
@@ -71,6 +77,8 @@ def _map_prototype_error(exc: BaseException) -> NoReturn:
     if isinstance(exc, KeyError):
         raise HTTPException(404, "找不到資源") from exc
     if isinstance(exc, PrototypeError):
+        if "cross-tenant" in str(exc):
+            raise HTTPException(404, "找不到資源") from exc
         status = 409 if exc.code == "HOLD" else 403
         detail = str(exc) or exc.code
         raise HTTPException(status, detail) from exc
@@ -126,6 +134,8 @@ def _idem_run(
                     result = action()
                 except (PrototypeError, PermissionError, KeyError) as exc:
                     _map_prototype_error(exc)
+                except (ValidationError, TypeError, ValueError) as exc:
+                    raise HTTPException(422, "請求內容無效") from exc
                 if not isinstance(result, dict):
                     raise HTTPException(500, "內部回應格式錯誤")
                 durable_result = dict(result)
@@ -142,6 +152,8 @@ def _idem_run(
                 result = action()
             except (PrototypeError, PermissionError, KeyError) as exc:
                 _map_prototype_error(exc)
+            except (ValidationError, TypeError, ValueError) as exc:
+                raise HTTPException(422, "請求內容無效") from exc
             if not isinstance(result, dict):
                 raise HTTPException(500, "內部回應格式錯誤")
             created = dict(result)
@@ -556,5 +568,151 @@ def prototype_router(provider: Callable[[], Any]) -> APIRouter:
             sig=_idem_sig(body),
             action=_action,
         )
+
+    def ops_context(payload: Any, tid: str) -> tuple[dict[str, Any], str, str, str]:
+        body = _body(payload)
+        op, shift = _operator_shift(body)
+        _verify_shift(provider, tenant_id=tid, operator_id=op, shift_id=shift)
+        return body, op, shift, _idempotency_key(body)
+
+    def required_text(body: dict[str, Any], name: str) -> str:
+        value = body.get(name)
+        if not isinstance(value, str) or not value.strip():
+            raise HTTPException(422, f"{name} 必填且須為字串")
+        return value.strip()
+
+    def object_field(body: dict[str, Any], name: str, *, required: bool = True) -> dict[str, Any]:
+        value = body.get(name, {} if not required else None)
+        if not isinstance(value, dict):
+            raise HTTPException(422, f"{name} 須為物件")
+        return value
+
+    def number(value: Any, name: str, *, zero: bool = True) -> None:
+        if (isinstance(value, bool) or not isinstance(value, (int, float))
+                or not math.isfinite(value) or value < 0 or (not zero and value == 0)):
+            raise HTTPException(422, f"{name} 須為有效數字")
+
+    @router.post("/units/{unit_id}/actual-costs")
+    def actual_cost(unit_id: str, payload: Any = Body(default=None), x_tenant_id: str | None = Header(default=None)) -> dict[str, Any]:
+        tid = _tenant_header(x_tenant_id)
+        pf = factory()
+        _unit_or_404(pf, unit_id, tid)
+        body, op, shift, idem = ops_context(payload, tid)
+        source = required_text(body, "source")
+        currency = required_text(body, "currency").upper()
+        if currency not in {"TWD", "USD", "CNY", "EUR"}:
+            raise HTTPException(422, "currency 無效")
+        components = object_field(body, "components")
+        for key, value in components.items():
+            if key in {"engineeringHash", "remnantReturnId", "currency"}:
+                if not isinstance(value, str) or not value.strip():
+                    raise HTTPException(422, f"{key} 須為字串")
+            elif value is not None:
+                number(value, key)
+        remnant = body.get("remnantReturnId", components.get("remnantReturnId"))
+        if remnant is not None and (not isinstance(remnant, str) or not remnant.strip()):
+            raise HTTPException(422, "remnantReturnId 須為字串")
+        if remnant is not None:
+            try:
+                provider().remnants.get(remnant, tenant_id=tid)
+            except (KeyError, PermissionError):
+                raise HTTPException(404, "找不到資源") from None
+        def record_cost() -> dict[str, Any]:
+            current = _unit_or_404(pf, unit_id, tid)
+            candidate = _candidate_or_404(pf, str(current["candidateId"]), tid)
+            if candidate.get("state") == "SUPERSEDED" or candidate.get("engineeringHash") != current.get("engineeringHash"):
+                raise HTTPException(409, "engineeringHash 已過期")
+            return pf.record_actual_cost(unit_id, tenant_id=tid, operator_id=op, shift_id=shift,
+                source=source, components=components, currency=currency, remnant_return_id=remnant)
+
+        return _idem_run(pf, tenant_id=tid, scope=f"cost::{unit_id}", idem_key=idem, sig=_idem_sig(body), action=record_cost)
+
+    @router.post("/units/{unit_id}/packaging-checklists")
+    def packaging(unit_id: str, payload: Any = Body(default=None), x_tenant_id: str | None = Header(default=None)) -> dict[str, Any]:
+        tid = _tenant_header(x_tenant_id)
+        pf = factory()
+        _unit_or_404(pf, unit_id, tid)
+        body, op, shift, idem = ops_context(payload, tid)
+        source = required_text(body, "source")
+        observed = object_field(body, "observed")
+        observations = object_field(body, "observations", required=False)
+        for key in ("cartonLengthMm", "cartonWidthMm", "cartonHeightMm", "packedWeightKg"):
+            number(observed.get(key), key, zero=False)
+        for key in ("hardwareQty", "partCount", "packagingQty", "assemblyMinutes"):
+            value = observed.get(key, observations.get(key))
+            if value is not None:
+                number(value, key)
+                if key in {"hardwareQty", "partCount"} and value != int(value):
+                    raise HTTPException(422, f"{key} 須為整數")
+        allowed = {"packingFit": {"OK", "PASS", "YES", "FAIL", "MISMATCH", "NO"},
+                   "missingParts": {"NO", "OK", "PASS", "YES", "TRUE", "FAIL", "MISSING", "FALSE"},
+                   "damageDefect": {"NO", "OK", "PASS", "YES", "TRUE", "FAIL", "DAMAGED", "FALSE"}}
+        for key, choices in allowed.items():
+            value = observed.get(key, observations.get(key))
+            if value is not None and (not isinstance(value, str) or value.upper() not in choices):
+                raise HTTPException(422, f"{key} 無效")
+        for data in (observed, observations):
+            for key in ("engineeringHash", "certificationClaim", "testStandard"):
+                if key in data and (not isinstance(data[key], str) or not data[key].strip()):
+                    raise HTTPException(422, f"{key} 須為字串")
+            if "certification" in data and not isinstance(data["certification"], bool):
+                raise HTTPException(422, "certification 須為布林值")
+            if "certifiedReport" in data and not isinstance(data["certifiedReport"], dict):
+                raise HTTPException(422, "certifiedReport 須為物件")
+        refs = body.get("damRefs", [])
+        if not isinstance(refs, list) or any(not isinstance(ref, dict) for ref in refs):
+            raise HTTPException(422, "damRefs 須為物件陣列")
+        return _idem_run(pf, tenant_id=tid, scope=f"packaging::{unit_id}", idem_key=idem, sig=_idem_sig(body),
+            action=lambda: pf.packaging_checklist(unit_id, tenant_id=tid, operator_id=op, shift_id=shift,
+                source=source, observed=observed, observations=observations, dam_refs=refs))
+
+    @router.post("/units/{unit_id}/decisions")
+    def unit_decision(unit_id: str, payload: Any = Body(default=None), x_tenant_id: str | None = Header(default=None)) -> dict[str, Any]:
+        tid = _tenant_header(x_tenant_id)
+        pf = factory()
+        _unit_or_404(pf, unit_id, tid)
+        body, op, shift, idem = ops_context(payload, tid)
+        decision = required_text(body, "decision")
+        if decision not in {"PASS_AS_BUILT", "REWORK_CURRENT_UNIT", "CREATE_ECO", "HOLD_SKU", "SCRAP_UNIT"}:
+            raise HTTPException(422, "decision 無效")
+        reason = required_text(body, "reason")
+        changes = object_field(body, "changes", required=False)
+        return _idem_run(pf, tenant_id=tid, scope=f"decision::{unit_id}", idem_key=idem, sig=_idem_sig(body),
+            durable_intent=decision == "CREATE_ECO",
+            action=lambda: pf.decide(unit_id, tenant_id=tid, operator_id=op, shift_id=shift,
+                decision=decision, reason=reason, changes=changes, idempotency_key=idem))
+
+    @router.post("/candidates/{candidate_id}/ecos")
+    def create_eco(candidate_id: str, payload: Any = Body(default=None), x_tenant_id: str | None = Header(default=None)) -> dict[str, Any]:
+        tid = _tenant_header(x_tenant_id)
+        pf = factory()
+        _candidate_or_404(pf, candidate_id, tid)
+        body, op, shift, idem = ops_context(payload, tid)
+        reason = required_text(body, "reason")
+        classification = body.get("classification", "ENGINEERING")
+        if not isinstance(classification, str) or classification not in ("ENGINEERING", "NON_ENGINEERING_REVISION"):
+            raise HTTPException(422, "classification 無效")
+        changes = object_field(body, "changes", required=False)
+        accept = _json_bool(body, "accept", default=True)
+        return _idem_run(pf, tenant_id=tid, scope=f"eco::{candidate_id}", idem_key=idem, sig=_idem_sig(body),
+            durable_intent=True,
+            action=lambda: pf.create_eco(candidate_id, tenant_id=tid, operator_id=op, shift_id=shift,
+                reason=reason, classification=classification, changes=changes, accept=accept))
+
+    @router.get("/ecos")
+    def list_ecos(offset: int = Query(0, ge=0), limit: int = Query(100, ge=1, le=100),
+                  x_tenant_id: str | None = Header(default=None)) -> dict[str, Any]:
+        tid = _tenant_header(x_tenant_id)
+        rows = sorted((row for row in factory().ecos.values() if row.get("tenantId") == tid),
+                      key=lambda row: str(row.get("at") or row.get("ecoId") or ""))
+        return {"items": rows[offset:offset + limit], "total": len(rows), "offset": offset, "limit": limit}
+
+    @router.get("/ecos/{eco_id}")
+    def get_eco(eco_id: str, x_tenant_id: str | None = Header(default=None)) -> dict[str, Any]:
+        tid = _tenant_header(x_tenant_id)
+        row = factory().ecos.get(eco_id)
+        if row is None or row.get("tenantId") != tid:
+            raise HTTPException(404, "找不到資源")
+        return row
 
     return router

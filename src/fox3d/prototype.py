@@ -2845,6 +2845,7 @@ class PrototypeFactory:
         decision: str,
         reason: str,
         changes: dict[str, Any] | None = None,
+        idempotency_key: str | None = None,
     ) -> dict[str, Any]:
         ident = self._identity(tenant_id=tenant_id, operator_id=operator_id, shift_id=shift_id)
         if decision not in DECISIONS:
@@ -2853,6 +2854,11 @@ class PrototypeFactory:
             raise PrototypeError("BLOCKED", "decision requires reason")
         unit = self.units[prototype_unit_id]
         self._require_tenant(unit, tenant_id)
+        decision_key = f"{tenant_id}::api-decision::{prototype_unit_id}::{idempotency_key}" if idempotency_key else None
+        if decision_key:
+            previous = self._lookup_idem(decision_key)
+            if previous is not None:
+                return previous
         meas = self.measurements.get(unit.get("latestMeasurementId") or "")
         if decision == "PASS_AS_BUILT":
             if unit["state"] in BUILD_INCOMPLETE_STATES:
@@ -2908,6 +2914,8 @@ class PrototypeFactory:
             "liveMachineControl": False,
         }
         self.decisions[body["decisionId"]] = body
+        if decision_key:
+            self._bind_idem(decision_key, body)
         self._emit(
             "prototype.decision",
             tenant_id=tenant_id,
@@ -2943,7 +2951,9 @@ class PrototypeFactory:
             found_eco = self._lookup_idem(eco_key)
             if found_eco is not None:
                 return found_eco
-        eco_id = new_id()
+        checkpoint_key = f"{tenant_id}::eco-checkpoint::{eco_key}"
+        checkpoint = self.api_idem.get(checkpoint_key) if accept else None
+        eco_id = str(checkpoint["ecoId"]) if checkpoint else new_id()
         if not accept:
             body = {
                 "ecoId": eco_id,
@@ -3075,8 +3085,15 @@ class PrototypeFactory:
             "createdAt": _now(),
             "liveCnc": False,
         }
+        if checkpoint:
+            new_cand = dict(checkpoint["candidate"])
         if new_cand["engineeringHash"] == old_hash:
             raise PrototypeError("BLOCKED", "no-op engineering ECO rejects")
+        if not checkpoint:
+            # Persist the exact external write before touching the portfolio store,
+            # so a retry after a crash reuses the same candidate and ECO IDs.
+            self.api_idem[checkpoint_key] = {"ecoId": eco_id, "candidate": new_cand}
+            self.persist()
         self.platform.portfolio.candidates[new_cand["candidateId"]] = new_cand
         old["state"] = "SUPERSEDED"
         old["supersededBy"] = new_cand["candidateId"]
