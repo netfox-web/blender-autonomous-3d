@@ -32,9 +32,6 @@ _PROMOTE_TARGETS = frozenset(_RESEARCH_PROMOTE_TARGETS)
 
 _DB_LOCKS: dict[str, threading.Lock] = {}
 _DB_GUARD = threading.Lock()
-_HYDRATED: dict[str, int] = {}
-_HYDRATE_GUARD = threading.RLock()
-
 _OFFLINE_JUDGE = VisionJudge(HeuristicVisionProvider())
 
 
@@ -122,7 +119,9 @@ def _safe_upsert_registry(registry: RecipeRegistry, recipe: Recipe) -> None:
     if existing and existing.tenant_id == "system" and existing.status == "PRODUCTION":
         return
     try:
+        version = recipe.version
         registry.upsert(recipe)
+        recipe.version = version
     except ValueError:
         return
 
@@ -139,28 +138,23 @@ def _persist_recipe(db: sqlite3.Connection, recipe: Recipe) -> None:
     )
 
 
+def _refresh_registry(db: sqlite3.Connection, plat: Any) -> None:
+    for row in db.execute("SELECT data FROM tenant_recipes"):
+        try:
+            parsed = json.loads(str(row[0]))
+        except json.JSONDecodeError:
+            continue
+        if isinstance(parsed, dict):
+            _safe_upsert_registry(plat.recipes, _recipe_from_dict(parsed))
+
+
 def ensure_hydrated(plat: Any) -> None:
-    root_key = str(plat.root.resolve())
-    registry_id = id(plat.recipes)
-    with _HYDRATE_GUARD:
-        if _HYDRATED.get(root_key) == registry_id:
-            return
     db_path = _db_path(plat)
     with _db_lock(db_path), FileLock(db_path.with_suffix(".lock")):
         with closing(sqlite3.connect(db_path, timeout=30)) as db:
             _ensure_schema(db)
             db.commit()
-            rows = db.execute("SELECT data FROM tenant_recipes").fetchall()
-    for row in rows:
-        try:
-            parsed = json.loads(str(row[0]))
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(parsed, dict):
-            continue
-        _safe_upsert_registry(plat.recipes, _recipe_from_dict(parsed))
-    with _HYDRATE_GUARD:
-        _HYDRATED[root_key] = registry_id
+            _refresh_registry(db, plat)
 
 
 def _require_nonempty_str(body: dict[str, Any], field: str) -> str:
@@ -337,6 +331,7 @@ def attach_studio_recipe_routes(router: APIRouter, provider: Callable[[], Any]) 
                 db.commit()
                 with db:
                     db.execute("BEGIN IMMEDIATE")
+                    _refresh_registry(db, plat)
                     prev = db.execute(
                         "SELECT fingerprint, payload FROM studio_idempotency WHERE tenant = ? AND scope = ? AND idem = ?",
                         (tenant, scope, idem_key),
@@ -384,9 +379,14 @@ def attach_studio_recipe_routes(router: APIRouter, provider: Callable[[], Any]) 
             if not recipe_type or len(recipe_type) > 80:
                 raise HTTPException(422, "type 無效")
         plat = provider()
-        ensure_hydrated(plat)
-        intel = RecipeIntelligence(plat.recipes)
-        rows = intel.snapshot(tenant)
+        lock, file_lock, path = _with_db(plat)
+        with lock, file_lock:
+            with closing(sqlite3.connect(path, timeout=30)) as db:
+                _ensure_schema(db)
+                db.commit()
+                _refresh_registry(db, plat)
+                rows = [_intel_row(recipe) for recipe in plat.recipes.find(tenant_id=tenant)]
+                rows.sort(key=lambda row: row["recipeId"])
         if status:
             rows = [r for r in rows if r.get("status") == status]
         if recipe_type:
@@ -425,6 +425,7 @@ def attach_studio_recipe_routes(router: APIRouter, provider: Callable[[], Any]) 
                 db.commit()
                 with db:
                     db.execute("BEGIN IMMEDIATE")
+                    _refresh_registry(db, plat)
                     prev = db.execute(
                         "SELECT fingerprint, payload FROM studio_idempotency WHERE tenant = ? AND scope = ? AND idem = ?",
                         (tenant, scope, idem_key),
@@ -466,28 +467,29 @@ def attach_studio_recipe_routes(router: APIRouter, provider: Callable[[], Any]) 
         if to_status not in _PROMOTE_TARGETS:
             raise HTTPException(422, "晉升目標無效")
         plat = provider()
-        ensure_hydrated(plat)
-        recipe = _require_tenant_recipe(plat, tenant, recipe_id)
-        if recipe.status == "PRODUCTION":
-            raise HTTPException(403, "無法變更 PRODUCTION Recipe")
-        agent = BlenderRecipeResearchAgent(plat.recipes, judge=_OFFLINE_JUDGE)
-        try:
-            promoted = agent.promote_candidate(recipe.recipe_id, to=to_status)
-        except KeyError:
-            raise HTTPException(404, "找不到 Recipe") from None
-        except ValueError as exc:
-            msg = str(exc)
-            if "PRODUCTION" in msg:
-                raise HTTPException(403, "無法晉升至 PRODUCTION") from None
-            if "forward-only" in msg or "CANDIDATE or APPROVED" in msg:
-                raise HTTPException(422, "晉升路徑無效") from None
-            raise HTTPException(422, "晉升失敗") from None
-
         lock, file_lock, path = _with_db(plat)
         with lock, file_lock:
             with closing(sqlite3.connect(path, timeout=30)) as db:
+                _ensure_schema(db)
+                db.commit()
                 with db:
-                    _ensure_schema(db)
+                    db.execute("BEGIN IMMEDIATE")
+                    _refresh_registry(db, plat)
+                    recipe = _require_tenant_recipe(plat, tenant, recipe_id)
+                    if recipe.status == "PRODUCTION":
+                        raise HTTPException(403, "無法變更 PRODUCTION Recipe")
+                    agent = BlenderRecipeResearchAgent(plat.recipes, judge=_OFFLINE_JUDGE)
+                    try:
+                        promoted = agent.promote_candidate(recipe.recipe_id, to=to_status)
+                    except KeyError:
+                        raise HTTPException(404, "找不到 Recipe") from None
+                    except ValueError as exc:
+                        msg = str(exc)
+                        if "PRODUCTION" in msg:
+                            raise HTTPException(403, "無法晉升至 PRODUCTION") from None
+                        if "forward-only" in msg or "CANDIDATE or APPROVED" in msg:
+                            raise HTTPException(422, "晉升路徑無效") from None
+                        raise HTTPException(422, "晉升失敗") from None
                     _persist_recipe(db, promoted)
         return _intel_row(promoted)
 
@@ -503,9 +505,6 @@ def attach_studio_recipe_routes(router: APIRouter, provider: Callable[[], Any]) 
         success = _parse_success(body.get("success"))
 
         plat = provider()
-        ensure_hydrated(plat)
-        recipe = _require_tenant_recipe(plat, tenant, recipe_id)
-
         lock, file_lock, path = _with_db(plat)
         from fox3d.infra import utcnow
 
@@ -515,6 +514,8 @@ def attach_studio_recipe_routes(router: APIRouter, provider: Callable[[], Any]) 
                 db.commit()
                 with db:
                     db.execute("BEGIN IMMEDIATE")
+                    _refresh_registry(db, plat)
+                    recipe = _require_tenant_recipe(plat, tenant, recipe_id)
                     prev = db.execute(
                         """
                         SELECT success FROM recipe_usage_idempotency

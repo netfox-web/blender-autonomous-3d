@@ -309,3 +309,66 @@ def test_openapi_registers_studio_routes(platform: Platform) -> None:
         "/api/pages/render/recipe-intelligence/{recipe_id}/usage",
     ):
         assert path in paths
+
+def test_independent_workers_refresh_creation_promotion_and_usage(platform: Platform) -> None:
+    other = Platform(root=platform.root, mock_blender=True)
+    a = TestClient(create_app(platform))
+    b = TestClient(create_app(other))
+    assert b.get(INTEL, headers=H_A).status_code == 200
+    created = a.post(RESEARCH, headers=H_A, json={"gpuIdle": True, "idempotencyKey": "worker-create"})
+    assert created.status_code == 200
+    rid = created.json()["created"][0]["recipeId"]
+    assert rid in {r["recipeId"] for r in b.get(INTEL, headers=H_A, params={"limit": 100}).json()["items"]}
+    assert rid not in {r["recipeId"] for r in b.get(INTEL, headers=H_B, params={"limit": 100}).json()["items"]}
+    promote = f"/api/pages/render/recipe-research/{rid}/promote"
+    assert b.post(promote, headers=H_B, json={"to": "APPROVED"}).status_code == 404
+    assert a.post(promote, headers=H_A, json={"to": "APPROVED"}).status_code == 200
+    assert b.post(promote, headers=H_A, json={"to": "CANDIDATE"}).status_code == 422
+    usage = f"{INTEL}/{rid}/usage"
+    for client, key in ((a, "use-a"), (b, "use-b")):
+        assert client.post(usage, headers=H_A, json={"idempotencyKey": key, "success": True}).status_code == 200
+    replay = a.post(usage, headers=H_A, json={"idempotencyKey": "use-a", "success": True}).json()
+    assert replay["usageCount"] == 2
+    assert replay["idempotentReplay"] is True
+    row = next(r for r in b.get(INTEL, headers=H_A, params={"limit": 100}).json()["items"] if r["recipeId"] == rid)
+    assert row["status"] == "APPROVED"
+    assert row["tenantId"] == TENANT_A
+    assert row["usageCount"] == 2
+
+
+def _worker_recipe_action(root: str, action: str, recipe_id: str, result: Any) -> None:
+    client = TestClient(create_app(Platform(root=Path(root), mock_blender=True)))
+    if action == "create":
+        response = client.post(RESEARCH, headers=H_A, json={"gpuIdle": True, "idempotencyKey": "process-create"})
+        result.put((response.status_code, response.json()["created"][0]["recipeId"]))
+    elif action == "promote":
+        response = client.post(f"/api/pages/render/recipe-research/{recipe_id}/promote", headers=H_A, json={"to": "APPROVED"})
+        result.put((response.status_code, ""))
+    else:
+        response = client.post(f"{INTEL}/{recipe_id}/usage", headers=H_A, json={"idempotencyKey": action, "success": True})
+        result.put((response.status_code, ""))
+
+
+def test_recipe_updates_across_processes(platform: Platform) -> None:
+    import multiprocessing
+
+    ctx = multiprocessing.get_context("spawn")
+    client = TestClient(create_app(platform))
+    assert client.get(INTEL, headers=H_A).status_code == 200
+
+    def run(action: str, rid: str = "") -> tuple[int, str]:
+        result = ctx.Queue()
+        process = ctx.Process(target=_worker_recipe_action, args=(str(platform.root), action, rid, result))
+        process.start()
+        process.join()
+        assert process.exitcode == 0
+        return result.get()
+
+    status, rid = run("create")
+    assert status == 200
+    assert rid in {r["recipeId"] for r in client.get(INTEL, headers=H_A, params={"limit": 100}).json()["items"]}
+    assert run("promote", rid)[0] == 200
+    assert run("process-use", rid)[0] == 200
+    usage = client.post(f"{INTEL}/{rid}/usage", headers=H_A, json={"idempotencyKey": "parent-use", "success": True})
+    assert usage.json()["usageCount"] == 2
+    assert client.post(f"/api/pages/render/recipe-research/{rid}/promote", headers=H_A, json={"to": "CANDIDATE"}).status_code == 422
