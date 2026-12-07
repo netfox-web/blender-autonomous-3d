@@ -9,6 +9,7 @@
   <script defer src="/admin/recipes/assets/fox3d-shell.js"></script>
   <script defer src="/admin/pages/assets/readiness.js"></script>
   <script defer src="/admin/pages/assets/readiness-catalog.js"></script>
+  <script defer src="/admin/pages/assets/readiness-commerce.js"></script>
 </head>
 <body>
   <main class="rd">
@@ -28,6 +29,7 @@
       <a href="#rd-safety">安全評估</a>
       <a href="#physical-os">實體作業 OS</a>
       <a href="#catalog">商品目錄草稿</a>
+      <a href="#commerce-packs">六視角內容包</a>
       <a href="#commerce">電商匯入</a>
       <a href="#rd-snapshots">電商快照</a>
     </nav>
@@ -52,6 +54,22 @@
       <label class="rd-field">冪等鍵 <input id="lf-key"></label>
       <button type="button" id="lf-submit" class="rd-btn">產生候選</button>
       <p id="lf-status" role="status"></p><ul id="lf-list"></ul>
+    </section>
+
+    <section id="commerce-packs" class="rd-section" aria-labelledby="cp-heading">
+      <h2 id="cp-heading">電商六視角內容包（FIXTURE / MOCK）</h2>
+      <p class="rd-muted">離線模擬六個視角與 QA。MOCK 不是正式商品圖；BLOCKED 與 QA 拒絕不會標成核准。商業生產旗標維持未就緒。</p>
+      <label class="rd-field">冪等鍵 <input id="cp-key" spellcheck="false" autocomplete="off"></label>
+      <button type="button" class="rd-btn rd-btn-accent" id="cp-submit">產生內容包</button>
+      <dialog id="cp-dialog">
+        <p class="rd-muted">請確認以下內容後再送出。欄位已快照並鎖定，對話框開啟後修改表單不會影響此次請求。</p>
+        <pre id="cp-snap" class="rd-snap"></pre>
+        <p id="cp-error" role="alert"></p>
+        <button type="button" class="rd-btn rd-btn-accent" id="cp-confirm">確認</button>
+        <button type="button" class="rd-btn" id="cp-cancel">取消</button>
+      </dialog>
+      <p id="cp-status" role="status"></p>
+      <ul id="cp-list"></ul>
     </section>
 
     <section id="rd-kpi" class="rd-section" aria-labelledby="rd-h-kpi">

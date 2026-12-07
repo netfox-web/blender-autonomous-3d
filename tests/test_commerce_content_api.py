@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from typing import Any
 
 from fastapi.testclient import TestClient
@@ -201,3 +202,19 @@ def test_generation_failure_hides_internals_and_stores_nothing(platform: Platfor
     assert "commerce-secret" not in response.text
     assert "Traceback" not in response.text
     assert client.get(BASE, headers=A).json()["items"] == []
+
+
+def test_commerce_panel_script_snapshots_dialog_and_uses_text() -> None:
+    root = Path(__file__).resolve().parents[1] / "src/fox3d/static/pages"
+    html = (root / "readiness.html").read_text(encoding="utf-8")
+    script = (root / "readiness-commerce.js").read_text(encoding="utf-8")
+    assert html.count("/admin/pages/assets/readiness-commerce.js") == 1
+    assert 'id="commerce-packs"' in html
+    assert 'id="cp-dialog"' in html
+    assert "innerHTML" not in script
+    assert "textContent" in script
+    assert script.index("dialog.returnValue = ''") < script.index("dialog.showModal()")
+    assert "confirm.disabled = true" in script
+    assert "網路錯誤" in script
+    assert "REJECT_COMMERCE_QA" in script
+    assert "未就緒" in script
