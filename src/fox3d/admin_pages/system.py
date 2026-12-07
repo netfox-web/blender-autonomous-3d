@@ -12,7 +12,7 @@ from fastapi.responses import HTMLResponse
 
 from fox3d.admin_pages import page_response
 from fox3d.capabilities import FINAL_RENDER_CAPABILITIES, PREVIEW_CAPABILITIES, VIDEO_CAPABILITIES
-from fox3d.infra import validate_tenant_id
+from fox3d.infra import AdministrativeDisable, validate_tenant_id
 
 FEATURES = {"system": "/admin/system"}
 
@@ -62,10 +62,20 @@ def _require_text(body: dict[str, Any], field: str) -> str:
     return raw.strip()
 
 
+def _node_status(node: Any) -> str:
+    if getattr(node, "admin_disabled", False) or getattr(node, "status", None) == "disabled":
+        return "disabled"
+    status = getattr(node, "status", None)
+    return status if isinstance(status, str) else "offline"
+
+
 def _node_truth(node: Any, *, mock_blender: bool) -> str:
-    if node.status == "offline":
+    status = _node_status(node)
+    if status == "disabled":
+        return "disabled"
+    if status == "offline":
         return "offline"
-    if node.status == "draining":
+    if status == "draining":
         return "draining"
     caps = node.capabilities if isinstance(node.capabilities, dict) else {}
     if mock_blender or caps.get("mock") is True or caps.get("discoverySource") == "MOCK":
@@ -95,7 +105,7 @@ def _node_view(node: Any, *, mock_blender: bool) -> dict[str, Any]:
     return {
         "targetKey": node.target_key,
         "name": node.name,
-        "status": node.status,
+        "status": _node_status(node),
         "truth": _node_truth(node, mock_blender=mock_blender),
         "capabilities": capabilities,
         "capabilityFlags": public_caps,
@@ -109,16 +119,27 @@ def _as_dict(value: Any) -> dict[str, Any]:
     return {}
 
 
+def _signature_status(signature: Any) -> str:
+    """A stored marker is not a verified signature.
+
+    ``ScriptRegistry.authorize`` only rejects an empty string and ``unsigned``.
+    It does not check a cryptographic signature or a trust source, and the
+    built-in script uses the fixed marker ``fox3d-builtin``. Callers must not
+    treat any other string as signed.
+    """
+    if isinstance(signature, str) and signature.strip() not in {"", "unsigned"}:
+        return "UNVERIFIED"
+    return "UNSIGNED"
+
+
 def _script_view(rec: dict[str, Any]) -> dict[str, Any]:
-    signature = rec.get("signature")
-    signed = isinstance(signature, str) and signature not in {"", "unsigned"}
     limits = _as_dict(rec.get("resourceLimits"))
     files = rec.get("filesystemRestrictions")
     network = rec.get("networkRestrictions")
     return {
         "name": rec.get("name"),
         "sha256": rec.get("sha256"),
-        "signatureStatus": "SIGNED" if signed else "UNSIGNED",
+        "signatureStatus": _signature_status(rec.get("signature")),
         "allowlist": bool(rec.get("allowlist")),
         "status": rec.get("status"),
         "sandbox": bool(rec.get("sandbox")),
@@ -280,7 +301,11 @@ def _scrub(value: Any, banned: tuple[str, ...]) -> Any:
 
 def _governance(plat: Any, tenant: str) -> dict[str, Any]:
     mock = bool(getattr(plat, "mock_blender", False))
-    nodes = [_node_view(node, mock_blender=mock) for node in plat.compute.all()]
+    nodes = [
+        _node_view(node, mock_blender=mock)
+        for node in plat.compute.all()
+        if getattr(node, "owner_tenant", None) == tenant
+    ]
     nodes.sort(key=lambda item: str(item["targetKey"]))
     scripts = [_script_view(rec) for rec in getattr(plat.scripts, "_scripts", {}).values() if isinstance(rec, dict)]
     scripts.sort(key=lambda item: str(item.get("name") or ""))
@@ -334,17 +359,22 @@ def _book(plat: Any) -> _ControlBook:
         return book
 
 
-def _apply_control(plat: Any, target_key: str, action: str, reason: str, idem: str) -> dict[str, Any]:
+def _apply_control(plat: Any, target_key: str, action: str, reason: str, idem: str, tenant: str) -> dict[str, Any]:
     node = plat.compute.get(target_key)
     if node is None:
         raise HTTPException(404, "找不到算力節點")
-    previous = node.status
-    if action == "drain":
-        drained = plat.drain.request_drain(target_key, reason)
-        status = str(drained.get("status") or "")
-    else:
-        updated = plat.compute.control(target_key, action, reason)
-        status = str(updated.status)
+    if getattr(node, "owner_tenant", None) != tenant:
+        raise HTTPException(403, "無權控制此算力節點")
+    previous = _node_status(node)
+    try:
+        if action == "drain":
+            drained = plat.drain.request_drain(target_key, reason)
+            status = str(drained.get("status") or "")
+        else:
+            updated = plat.compute.control(target_key, action, reason)
+            status = _node_status(updated)
+    except AdministrativeDisable as exc:
+        raise HTTPException(409, "節點已管理性停用，須先恢復") from exc
     return {
         "targetKey": target_key,
         "action": action,
@@ -388,7 +418,7 @@ def router(provider: Callable[[], Any]) -> APIRouter:
         if body.get("confirm") is not True:
             raise HTTPException(422, "confirm 必須為 true")
         action = body.get("action")
-        if action not in _ACTIONS:
+        if not isinstance(action, str) or action not in _ACTIONS:
             raise HTTPException(422, "action 僅能為 drain、resume 或 disable")
         reason = _require_text(body, "reason")
         idem = _require_text(body, "idempotencyKey")
@@ -403,7 +433,7 @@ def router(provider: Callable[[], Any]) -> APIRouter:
         plat = provider()
 
         def apply() -> dict[str, Any]:
-            return _apply_control(plat, target_key, str(action), reason, idem)
+            return _apply_control(plat, target_key, action, reason, idem, tenant)
 
         return _book(plat).run(tenant, idem, fingerprint, apply)
 

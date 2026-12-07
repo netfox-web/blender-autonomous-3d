@@ -19,7 +19,45 @@
     items.forEach(item => { const li = document.createElement('li'); li.textContent = render(item); ul.append(li); });
     parent.append(ul);
   };
-  const honest = text => ['MOCK', 'PARTIAL', 'UNAVAILABLE', 'draining', 'offline', 'BLOCKED', 'UNSIGNED'].includes(text);
+  const honest = text => ['MOCK', 'PARTIAL', 'UNAVAILABLE', 'draining', 'offline', 'disabled', 'BLOCKED', 'UNSIGNED', 'UNVERIFIED'].includes(text);
+  let controlSeq = 0;
+  const webCrypto = () => {
+    try {
+      if (typeof crypto !== 'undefined' && crypto) return crypto;
+    } catch (_) { /* no crypto binding */ }
+    try {
+      if (window.crypto) return window.crypto;
+    } catch (_) { /* no window */ }
+    return null;
+  };
+  // A new confirmation gets a new key. The snapshot keeps that key for retries of the same dialog.
+  const newControlKey = () => {
+    const subtle = webCrypto();
+    try {
+      if (subtle && typeof subtle.randomUUID === 'function') {
+        const id = subtle.randomUUID();
+        if (typeof id === 'string' && id) return id;
+      }
+    } catch (_) { /* insecure context or disabled */ }
+    controlSeq += 1;
+    let entropy = '';
+    try {
+      if (subtle && typeof subtle.getRandomValues === 'function') {
+        const bytes = new Uint8Array(16);
+        subtle.getRandomValues(bytes);
+        entropy = Array.from(bytes, (byte) => byte.toString(16).padStart(2, '0')).join('');
+      }
+    } catch (_) { /* fall through */ }
+    if (!entropy) {
+      entropy = Math.random().toString(16).slice(2) + Math.random().toString(16).slice(2);
+    }
+    return `local-${controlSeq.toString(16)}-${entropy}`;
+  };
+  const signatureText = (status) => {
+    if (status === 'VERIFIED') return 'VERIFIED（已驗證）';
+    if (status === 'UNSIGNED') return 'UNSIGNED（未簽章）';
+    return '僅有簽章欄位／未驗證';
+  };
   const currentTenant = () => {
     let tenant = 'sonaqueen-home';
     try { tenant = localStorage.getItem('fox3d.tenant') || tenant; } catch (_) { /* storage may be disabled */ }
@@ -50,7 +88,7 @@
     const reason = el('node-reason').value.trim();
     if (!reason) { el('node-form-error').textContent = '請填寫原因'; return; }
     el('node-form-error').textContent = '';
-    const idempotencyKey = (window.crypto && crypto.randomUUID) ? crypto.randomUUID() : `local-${action}-${node.targetKey}`;
+    const idempotencyKey = newControlKey();
     snapshot = { targetKey: node.targetKey, action, reason, name: node.name || node.targetKey, idempotencyKey };
     el('node-dialog-title').textContent = '確認節點控制';
     el('node-dialog-summary').textContent = `節點 ${snapshot.name}（${snapshot.targetKey}）動作 ${snapshot.action}，原因：${snapshot.reason}`;
@@ -146,7 +184,7 @@
       title.textContent = value(node.name);
       card.append(title);
       line(card, '代號', value(node.targetKey));
-      line(card, '狀態', value(node.status), node.status === 'draining' || node.status === 'offline' || node.status === 'degraded');
+      line(card, '狀態', value(node.status), node.status === 'draining' || node.status === 'offline' || node.status === 'degraded' || node.status === 'disabled');
       line(card, '真相', value(node.truth), true);
       const caps = Array.isArray(node.capabilities) ? node.capabilities : [];
       line(card, '能力', caps.length ? caps.join(', ') : 'UNAVAILABLE（無能力資料）', !caps.length);
@@ -181,7 +219,7 @@
       card.className = 'script-card';
       line(card, '名稱', value(script.name));
       line(card, '雜湊', value(script.sha256));
-      line(card, '簽章', value(script.signatureStatus), script.signatureStatus !== 'SIGNED');
+      line(card, '簽章', signatureText(script.signatureStatus), script.signatureStatus !== 'VERIFIED');
       line(card, '狀態', value(script.status), script.status !== 'PRODUCTION');
       const limits = script.resourceLimits || {};
       line(card, '資源限制', `cpuSeconds=${value(limits.cpuSeconds)} memoryMb=${value(limits.memoryMb)}`);

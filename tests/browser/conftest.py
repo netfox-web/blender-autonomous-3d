@@ -46,8 +46,8 @@ def _free_port() -> int:
 
 def _make_platform(root) -> Platform:  # noqa: ANN001
     plat = Platform(root=root, mock_blender=True)
-    plat.register_node(target_key="5080-1", name="RTX 5080 #1", detected=_gpu("NVIDIA GeForce RTX 5080", 16))
-    plat.register_node(target_key="5090-1", name="RTX 5090 #1", detected=_gpu("NVIDIA GeForce RTX 5090", 32))
+    plat.register_node(target_key="5080-1", name="RTX 5080 #1", detected=_gpu("NVIDIA GeForce RTX 5080", 16), owner_tenant=TENANT)
+    plat.register_node(target_key="5090-1", name="RTX 5090 #1", detected=_gpu("NVIDIA GeForce RTX 5090", 32), owner_tenant=TENANT)
     return plat
 
 

@@ -8,7 +8,7 @@ import httpx
 import pytest
 from playwright.sync_api import Page, Route
 
-from tests.browser.conftest import XSS_PROBE, XSS_STRING, assert_markup_inert
+from tests.browser.conftest import TENANT, XSS_PROBE, XSS_STRING, assert_markup_inert
 
 pytestmark = pytest.mark.browser
 
@@ -51,6 +51,8 @@ def test_system_page_shows_route_coverage_and_truth_labels(admin_page: Page, adm
     sandbox = page.inner_text("#sandbox")
     assert "liveCnc" in sandbox and "false" in sandbox
     assert "PARTIAL" in sandbox
+    assert "僅有簽章欄位／未驗證" in sandbox
+    assert "SIGNED" not in sandbox
     assert page.locator("#coverage").inner_text().endswith("未認領路由：0") or "未認領路由：0" in page.locator("#coverage").inner_text()
 
 
@@ -153,7 +155,7 @@ def test_drain_cancel_and_network_failure_do_not_stick(admin_page: Page, admin_s
 
 def test_node_name_xss_stays_text(admin_page: Page, admin_server: dict[str, Any]) -> None:
     platform = admin_server["platform"]
-    platform.register_node(target_key="xss-node", name=XSS_STRING, detected=_gpu(XSS_STRING))
+    platform.register_node(target_key="xss-node", name=XSS_STRING, detected=_gpu(XSS_STRING), owner_tenant=TENANT)
     page = admin_page
     _open(page, admin_server["base_url"])
     assert XSS_PROBE in page.inner_text("#nodes")

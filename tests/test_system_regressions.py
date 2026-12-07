@@ -18,6 +18,14 @@ def test_system_page_latest_load_wins():
                     str(ROOT / 'src/fox3d/static/pages/system.js')], check=True, timeout=30)
 
 
+def test_system_control_keys_without_random_uuid():
+    node = shutil.which('node')
+    if not node:
+        pytest.skip('Node.js is required to exercise the page JavaScript')
+    subprocess.run([node, str(ROOT / 'tests/js/system_control_keys.js'),
+                    str(ROOT / 'src/fox3d/static/pages/system.js')], check=True, timeout=30)
+
+
 def test_installed_wheel_serves_system_page_and_assets(tmp_path):
     uv = shutil.which('uv')
     if not uv:

@@ -86,16 +86,24 @@ def transition(current: str, target: str) -> str:
 # Compute / capability / model / recipe registries
 # ---------------------------------------------------------------------------
 
+class AdministrativeDisable(ValueError):
+    """Drain cannot clear an administrative disable. Resume is the only way back."""
+
+
 @dataclass
 class ComputeNode:
     target_key: str
     name: str
-    status: str = "offline"  # online|offline|draining|degraded
+    status: str = "offline"  # online|offline|draining|degraded|disabled
     capabilities: dict[str, Any] = field(default_factory=dict)
     telemetry: dict[str, Any] = field(default_factory=dict)
     last_heartbeat_at: datetime | None = None
     gpus: list[dict[str, Any]] = field(default_factory=list)
     reserved_vram_gb: float = 0.0
+    # Set only by control("disable") and cleared only by control("resume").
+    # Heartbeat offline uses status "offline" and does not set this flag.
+    admin_disabled: bool = False
+    owner_tenant: str | None = None
 
 
 class ComputeRegistry:
@@ -106,9 +114,18 @@ class ComputeRegistry:
     def upsert_heartbeat(self, node: ComputeNode) -> ComputeNode:
         with self._lock:
             existing = self._nodes.get(node.target_key)
-            if existing and existing.status in {"draining", "degraded"} and node.status == "online":
-                # Drain/disable is sticky until an explicit resume (FoxStudio 0041).
-                node.status = existing.status
+            if existing is not None:
+                # Ownership is fixed at first registration. A heartbeat or a later
+                # register_node must not transfer the node to another tenant.
+                if existing.owner_tenant is not None:
+                    node.owner_tenant = existing.owner_tenant
+                if existing.admin_disabled:
+                    # Administrative disable outranks heartbeat online and re-registration.
+                    node.admin_disabled = True
+                    node.status = "disabled"
+                elif existing.status in {"draining", "degraded"} and node.status == "online":
+                    # Drain stays until an explicit resume (FoxStudio 0041).
+                    node.status = existing.status
             node.last_heartbeat_at = utcnow()
             self._nodes[node.target_key] = node
             return node
@@ -120,23 +137,28 @@ class ComputeRegistry:
         return list(self._nodes.values())
 
     def control(self, target_key: str, action: str, reason: str = "") -> ComputeNode:
-        node = self._nodes[target_key]
-        previous = node.status
-        if action == "drain":
-            node.status = "draining"
-        elif action == "disable":
-            node.status = "offline"
-        elif action == "resume":
-            node.status = "online"
-        else:
-            raise ValueError(f"unknown compute control: {action}")
-        node.telemetry = {
-            **node.telemetry,
-            "lastControl": action,
-            "reason": reason,
-            "previousStatus": previous,
-        }
-        return node
+        with self._lock:
+            node = self._nodes[target_key]
+            previous = "disabled" if node.admin_disabled else node.status
+            if action == "drain":
+                if node.admin_disabled:
+                    raise AdministrativeDisable("administratively disabled")
+                node.status = "draining"
+            elif action == "disable":
+                node.admin_disabled = True
+                node.status = "disabled"
+            elif action == "resume":
+                node.admin_disabled = False
+                node.status = "online"
+            else:
+                raise ValueError(f"unknown compute control: {action}")
+            node.telemetry = {
+                **node.telemetry,
+                "lastControl": action,
+                "reason": reason,
+                "previousStatus": previous,
+            }
+            return node
 
     def touch_heartbeats(self) -> None:
         """Refresh liveness for already-registered nodes without a full re-probe.
@@ -153,13 +175,17 @@ class ComputeRegistry:
     def mark_offline_stale(self, *, max_age_seconds: float = 60.0) -> list[str]:
         now = utcnow()
         recovered: list[str] = []
-        for node in self._nodes.values():
-            if node.last_heartbeat_at is None:
-                continue
-            age = (now - node.last_heartbeat_at).total_seconds()
-            if age > max_age_seconds and node.status == "online":
-                node.status = "offline"
-                recovered.append(node.target_key)
+        with self._lock:
+            for node in self._nodes.values():
+                if node.admin_disabled:
+                    node.status = "disabled"
+                    continue
+                if node.last_heartbeat_at is None:
+                    continue
+                age = (now - node.last_heartbeat_at).total_seconds()
+                if age > max_age_seconds and node.status == "online":
+                    node.status = "offline"
+                    recovered.append(node.target_key)
         return recovered
 
 
@@ -670,7 +696,7 @@ class Scheduler:
         preview = capability in {"BLENDER_PREVIEW", "BLENDER_SCENE", "PARAMETRIC_3D", "ACRYLIC_PREVIEW", "PACKAGING_FOLD", "ACRYLIC_PRODUCT"}
         candidates: list[tuple[float, ComputeNode, dict[str, Any]]] = []
         for node in self.compute.all():
-            if node.status != "online":
+            if node.admin_disabled or node.status != "online":
                 continue
             if not node.last_heartbeat_at:
                 continue
