@@ -9,9 +9,10 @@ from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import pytest
+from fastapi import Header
 from fastapi.testclient import TestClient
 
-from fox3d.admin_pages.system import FEATURES
+from fox3d.admin_pages.system import FEATURES, SystemPrincipal, authenticated_system_principal
 from fox3d.api import create_app
 from fox3d.blender import HostProbe
 from fox3d.capabilities import BLENDER_PREVIEW
@@ -25,7 +26,16 @@ SIGNATURE_MARKER = "SIGNATURE_MARKER_SHOULD_NOT_LEAK"
 
 
 def _client(platform):  # noqa: ANN001
-    return TestClient(create_app(platform))
+    app = create_app(platform)
+
+    def test_identity(x_tenant_id: str | None = Header(default=None)) -> SystemPrincipal:
+        # Test-only identity provider; production never trusts this header.
+        from fox3d.admin_pages.system import _require_tenant
+
+        return SystemPrincipal(_require_tenant(x_tenant_id), True)
+
+    app.dependency_overrides[authenticated_system_principal] = test_identity
+    return TestClient(app)
 
 
 def _control(client: TestClient, target: str, body: Any, headers: dict[str, str] | None = HEADERS):
@@ -510,3 +520,28 @@ def test_detected_host_nodes_belong_to_the_admin_tenant(platform, monkeypatch: p
     assert "detected-host-name" not in visible.text
     listed = next(item for item in visible.json()["nodes"] if item["targetKey"] == "local-5090")
     assert listed["status"] == "disabled"
+
+
+def test_authentication_and_spoofed_owner_header_fail_closed(platform):  # noqa: ANN001
+    app = create_app(platform)
+    client = TestClient(app)
+    body = {"action": "disable", "reason": "test", "confirm": True, "idempotencyKey": "spoof"}
+    path = "/api/pages/system/governance"
+    assert client.get(path, headers=HEADERS).status_code == 401
+    assert _control(client, "5080-1", body).status_code == 401
+    app.dependency_overrides[authenticated_system_principal] = lambda: SystemPrincipal("other-home", True)
+    assert client.get(path, headers=HEADERS).status_code == 403
+    foreign = client.get(path)
+    assert foreign.status_code == 200
+    assert all(node["targetKey"] != "5080-1" for node in foreign.json()["nodes"])
+    assert _control(client, "5080-1", body, headers=None).status_code == 403
+    for action in ("disable", "drain"):
+        assert _control(client, "5080-1", {**body, "action": action}).status_code == 403
+        assert platform.compute.get("5080-1").status == "online"
+    app.dependency_overrides[authenticated_system_principal] = lambda: SystemPrincipal("sonaqueen-home", False)
+    assert client.get(path, headers=HEADERS).status_code == 403
+    assert _control(client, "5080-1", body).status_code == 403
+    assert platform.compute.get("5080-1").status == "online"
+    app.dependency_overrides[authenticated_system_principal] = lambda: SystemPrincipal("sonaqueen-home", True)
+    assert client.get(path, headers=HEADERS).status_code == 200
+    assert _control(client, "5080-1", body).status_code == 200

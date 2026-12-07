@@ -5,9 +5,10 @@ from __future__ import annotations
 import json
 import threading
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Any
 
-from fastapi import APIRouter, Body, Header, HTTPException
+from fastapi import APIRouter, Body, Depends, Header, HTTPException
 from fastapi.responses import HTMLResponse
 
 from fox3d.admin_pages import page_response
@@ -47,6 +48,31 @@ def _require_tenant(x_tenant_id: str | None) -> str:
         return validate_tenant_id(x_tenant_id or "")
     except ValueError as exc:
         raise HTTPException(400, "X-Tenant-Id 無效") from exc
+
+
+@dataclass(frozen=True)
+class SystemPrincipal:
+    """Identity supplied by a trusted authentication integration, never by request headers."""
+
+    tenant_id: str
+    is_admin: bool
+
+
+def authenticated_system_principal() -> SystemPrincipal:
+    """Fail closed until the host application installs an authentication dependency."""
+    raise HTTPException(401, "需要經驗證的管理員身分")
+
+
+def _authorized_tenant(principal: SystemPrincipal, header: str | None) -> str:
+    if not isinstance(principal, SystemPrincipal) or principal.is_admin is not True:
+        raise HTTPException(403, "需要管理員權限")
+    try:
+        tenant = validate_tenant_id(principal.tenant_id)
+    except (ValueError, TypeError):
+        raise HTTPException(403, "無效的已驗證身分") from None
+    if header is not None and _require_tenant(header) != tenant:
+        raise HTTPException(403, "租戶與已驗證身分不符")
+    return tenant
 
 
 def _require_body(payload: Any) -> dict[str, Any]:
@@ -397,8 +423,11 @@ def router(provider: Callable[[], Any]) -> APIRouter:
         return page_response("system")
 
     @r.get("/api/pages/system/governance")
-    def system_governance(x_tenant_id: str | None = Header(default=None)) -> dict[str, Any]:
-        tenant = _require_tenant(x_tenant_id)
+    def system_governance(
+        x_tenant_id: str | None = Header(default=None),
+        principal: SystemPrincipal = Depends(authenticated_system_principal),
+    ) -> dict[str, Any]:
+        tenant = _authorized_tenant(principal, x_tenant_id)
         return _governance(provider(), tenant)
 
     @r.post("/api/pages/system/nodes/{target_key}/control")
@@ -406,15 +435,16 @@ def router(provider: Callable[[], Any]) -> APIRouter:
         target_key: str,
         payload: Any = Body(default=None),
         x_tenant_id: str | None = Header(default=None),
+        principal: SystemPrincipal = Depends(authenticated_system_principal),
     ) -> dict[str, Any]:
-        tenant = _require_tenant(x_tenant_id)
+        tenant = _authorized_tenant(principal, x_tenant_id)
         body = _require_body(payload)
         body_tenant = body.get("tenantId")
         if body_tenant not in (None, ""):
             if not isinstance(body_tenant, str):
                 raise HTTPException(422, "body tenantId must be a string")
             if body_tenant != tenant:
-                raise HTTPException(403, "body tenantId does not match X-Tenant-Id")
+                raise HTTPException(403, "body tenantId does not match authenticated tenant")
         if body.get("confirm") is not True:
             raise HTTPException(422, "confirm 必須為 true")
         action = body.get("action")
