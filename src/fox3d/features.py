@@ -151,17 +151,60 @@ def resolved_features() -> list[dict[str, Any]]:
     return out
 
 
+def _as_route_list(value: Any) -> list[Any] | None:
+    if isinstance(value, list | tuple):
+        return list(value)
+    return None
+
+
+def _iter_leaves(routes: list[Any], seen: set[int] | None = None) -> list[Any]:
+    """Expand path-less included routers down to HTTP routes.
+
+    FastAPI keeps each ``include_router`` as an ``_IncludedRouter`` whose own
+    ``path`` is None. The mounted paths live on ``effective_route_contexts()``
+    (prefixes already applied) or, for a hand-built nest, on child ``routes``.
+    """
+    if seen is None:
+        seen = set()
+    leaves: list[Any] = []
+    for route in routes:
+        marker = id(route)
+        if marker in seen:
+            continue
+        seen.add(marker)
+        contexts = getattr(route, "effective_route_contexts", None)
+        if callable(contexts):
+            leaves.extend(_iter_leaves(list(contexts()), seen))
+            continue
+        path = getattr(route, "path", None)
+        methods = getattr(route, "methods", None)
+        nested = _as_route_list(getattr(route, "routes", None))
+        if nested is not None and (path is None or not methods):
+            leaves.extend(_iter_leaves(nested, seen))
+            continue
+        leaves.append(route)
+    return leaves
+
+
+def _http_methods(route: Any) -> list[str]:
+    raw = getattr(route, "methods", None) or []
+    return sorted({m for m in raw if isinstance(m, str) and m != "HEAD"})
+
+
 def feature_index(routes: list[Any]) -> dict[str, Any]:
     """Registry plus the real routes each feature owns (longest prefix wins), and any route nobody owns."""
     features_now = resolved_features()
+    merged: dict[str, set[str]] = {}
+    for route in _iter_leaves(routes):
+        path = getattr(route, "path", None)
+        methods = _http_methods(route)
+        if not isinstance(path, str) or not methods or path == "/" or path.startswith(_SKIP):
+            continue
+        merged.setdefault(path, set()).update(methods)
     by_feature: dict[str, list[dict[str, str]]] = {f["id"]: [] for f in features_now}
     unclaimed: list[dict[str, str]] = []
-    for route in routes:
-        path = getattr(route, "path", None)
-        methods = sorted(m for m in (getattr(route, "methods", None) or []) if m != "HEAD")
-        if not path or not methods or path == "/" or path.startswith(_SKIP):
-            continue
-        entry = {"path": path, "methods": ",".join(methods)}
+    for path in sorted(merged):
+        entry = {"path": path, "methods": ",".join(sorted(merged[path]))}
         owner, best = None, -1
         for feature in features_now:
             for prefix in feature.get("prefixes", []):
@@ -171,5 +214,5 @@ def feature_index(routes: list[Any]) -> dict[str, Any]:
             by_feature[owner].append(entry)
         else:
             unclaimed.append(entry)
-    features = [dict(f, routes=sorted(by_feature[f["id"]], key=lambda r: r["path"])) for f in features_now]
+    features = [dict(f, routes=by_feature[f["id"]]) for f in features_now]
     return {"groups": GROUPS, "features": features, "unclaimed": unclaimed}
