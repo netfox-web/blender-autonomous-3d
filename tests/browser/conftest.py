@@ -15,6 +15,7 @@ import pytest
 import uvicorn
 from playwright.sync_api import Browser, sync_playwright
 
+from fox3d.admin_pages.system import SystemPrincipal, authenticated_system_principal
 from fox3d.api import create_app
 from fox3d.features import resolved_features
 from fox3d.platform import Platform
@@ -46,8 +47,8 @@ def _free_port() -> int:
 
 def _make_platform(root) -> Platform:  # noqa: ANN001
     plat = Platform(root=root, mock_blender=True)
-    plat.register_node(target_key="5080-1", name="RTX 5080 #1", detected=_gpu("NVIDIA GeForce RTX 5080", 16))
-    plat.register_node(target_key="5090-1", name="RTX 5090 #1", detected=_gpu("NVIDIA GeForce RTX 5090", 32))
+    plat.register_node(target_key="5080-1", name="RTX 5080 #1", detected=_gpu("NVIDIA GeForce RTX 5080", 16), owner_tenant=TENANT)
+    plat.register_node(target_key="5090-1", name="RTX 5090 #1", detected=_gpu("NVIDIA GeForce RTX 5090", 32), owner_tenant=TENANT)
     return plat
 
 
@@ -179,7 +180,9 @@ def admin_server(tmp_path_factory: pytest.TempPathFactory) -> Generator[dict[str
     platform = _make_platform(data_root / "data")
     restore_globals = seed_xss_fixture(platform)
     port = _free_port()
-    config = uvicorn.Config(create_app(platform), host="127.0.0.1", port=port, log_level="error")
+    app = create_app(platform)
+    app.dependency_overrides[authenticated_system_principal] = lambda: SystemPrincipal(TENANT, True)
+    config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error")
     server = uvicorn.Server(config)
     thread = threading.Thread(target=server.run, name="admin-browser-uvicorn", daemon=True)
     thread.start()

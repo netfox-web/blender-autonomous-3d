@@ -180,7 +180,14 @@ class Platform:
         self.scripts.register(name="blender_job.py", source=source, signature="fox3d-builtin", allow_production=True, sandbox=True)
 
     # ----- node / worker -------------------------------------------------
-    def register_node(self, *, target_key: str, name: str, detected: dict[str, Any] | None = None) -> ComputeNode:
+    def register_node(
+        self,
+        *,
+        target_key: str,
+        name: str,
+        detected: dict[str, Any] | None = None,
+        owner_tenant: str | None = None,
+    ) -> ComputeNode:
         detected = detected or detect_node()
         caps = capability_flags(detected)
         gpus = []
@@ -203,6 +210,7 @@ class Platform:
             capabilities=caps,
             gpus=gpus,
             telemetry={"operations": foxstudio_operations()},
+            owner_tenant=owner_tenant,
         )
         self.compute.upsert_heartbeat(node)
         self.capabilities.declare(target_key, list(cast(list[str], caps.get("capabilities") or [])))
@@ -245,8 +253,17 @@ class Platform:
                     "discoverySource": probe.discoverySource,
                 }
             )
-            node = self.register_node(target_key=key, name=str(gpu.get("name") or key), detected=detected)
-            if not probe.blender:
+            # Host GPUs are shared by the scheduler but owned by the local admin tenant the
+            # system page sends. Any other X-Tenant-Id can neither list nor control them.
+            node = self.register_node(
+                target_key=key,
+                name=str(gpu.get("name") or key),
+                detected=detected,
+                owner_tenant="sonaqueen-home",
+            )
+            if node.admin_disabled:
+                node.status = "disabled"
+            elif not probe.blender:
                 node.status = "offline"
                 node.telemetry["blocked"] = BLOCKED_NO_BLENDER
             elif not probe.optix:
