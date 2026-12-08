@@ -108,9 +108,12 @@ class LocalAdminAuthProvider:
     def _cookie_ok(self, request: Request) -> bool:
         presented = request.cookies.get(SYSTEM_ADMIN_COOKIE)
         expected = self._token
-        if not isinstance(presented, str) or len(presented) != len(expected):
+        # compare_digest() on str requires ASCII and raises TypeError otherwise.
+        # A quoted cookie of the same character length (43 octal "\351" escapes)
+        # decodes to non-ASCII text; that malformed credential must be a 401.
+        if not isinstance(presented, str) or not presented.isascii() or len(presented) != len(expected):
             return False
-        return hmac.compare_digest(presented, expected)
+        return hmac.compare_digest(presented.encode("ascii"), expected.encode("ascii"))
 
 
 def install_system_auth(app: FastAPI) -> LocalAdminAuthProvider:
