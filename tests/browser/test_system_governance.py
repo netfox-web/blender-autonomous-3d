@@ -83,32 +83,43 @@ def test_drain_dialog_snapshots_inputs_and_resets_return_value(admin_page: Page,
         }""",
         timeout=20_000,
     )
-    replay = httpx.post(
+    anonymous = httpx.post(
         f"{base}/api/pages/system/nodes/5080-1/control",
         headers={"X-Tenant-Id": "sonaqueen-home"},
         json=body,
     )
-    assert replay.status_code == 200
-    assert replay.json()["replayed"] is True
-    assert replay.json()["killed"] is False
-    conflict = httpx.post(
-        f"{base}/api/pages/system/nodes/5080-1/control",
-        headers={"X-Tenant-Id": "sonaqueen-home"},
-        json={**body, "reason": "other-reason"},
-    )
-    assert conflict.status_code == 409
-    missing = httpx.post(
-        f"{base}/api/pages/system/nodes/no-such-node/control",
-        headers={"X-Tenant-Id": "sonaqueen-home"},
-        json={"action": "drain", "reason": "missing", "confirm": True, "idempotencyKey": "browser-missing"},
-    )
-    assert missing.status_code == 404
-    invalid = httpx.post(
-        f"{base}/api/pages/system/nodes/5090-1/control",
-        headers={"X-Tenant-Id": "sonaqueen-home"},
-        json={"action": "drain", "confirm": True},
-    )
-    assert invalid.status_code == 422
+    assert anonymous.status_code == 401
+    assert anonymous.json()["detail"] == "需要經驗證的管理員身分"
+    assert "Traceback" not in anonymous.text
+    with httpx.Client(base_url=base, timeout=30.0) as session:
+        opened = session.get("/admin/system")
+        assert opened.status_code == 200
+        replay = session.post(
+            "/api/pages/system/nodes/5080-1/control",
+            headers={"X-Tenant-Id": "sonaqueen-home"},
+            json=body,
+        )
+        assert replay.status_code == 200
+        assert replay.json()["replayed"] is True
+        assert replay.json()["killed"] is False
+        conflict = session.post(
+            "/api/pages/system/nodes/5080-1/control",
+            headers={"X-Tenant-Id": "sonaqueen-home"},
+            json={**body, "reason": "other-reason"},
+        )
+        assert conflict.status_code == 409
+        missing = session.post(
+            "/api/pages/system/nodes/no-such-node/control",
+            headers={"X-Tenant-Id": "sonaqueen-home"},
+            json={"action": "drain", "reason": "missing", "confirm": True, "idempotencyKey": "browser-missing"},
+        )
+        assert missing.status_code == 404
+        invalid = session.post(
+            "/api/pages/system/nodes/5090-1/control",
+            headers={"X-Tenant-Id": "sonaqueen-home"},
+            json={"action": "drain", "confirm": True},
+        )
+        assert invalid.status_code == 422
 
 
 def test_drain_cancel_and_network_failure_do_not_stick(admin_page: Page, admin_server: dict[str, Any]) -> None:

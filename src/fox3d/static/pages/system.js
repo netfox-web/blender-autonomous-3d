@@ -58,11 +58,8 @@
     if (status === 'UNSIGNED') return 'UNSIGNED（未簽章）';
     return '僅有簽章欄位／未驗證';
   };
-  const currentTenant = () => {
-    let tenant = 'sonaqueen-home';
-    try { tenant = localStorage.getItem('fox3d.tenant') || tenant; } catch (_) { /* storage may be disabled */ }
-    return tenant;
-  };
+  // The shipped session is the local administrator. A tenant saved by another page must not be sent.
+  const currentTenant = () => 'sonaqueen-home';
   const setLocked = locked => {
     document.querySelectorAll('#node-reason, #refresh, .node-action').forEach(node => { node.disabled = locked; });
   };
@@ -114,6 +111,7 @@
     try {
       response = await fetch(`/api/pages/system/nodes/${encodeURIComponent(current.targetKey)}/control`, {
         method: 'POST',
+        credentials: 'same-origin',
         headers: { 'X-Tenant-Id': currentTenant(), 'Content-Type': 'application/json' },
         body: JSON.stringify({
           action: current.action,
@@ -246,7 +244,7 @@
     ['health', 'blender', 'gpu', 'routes', 'coverage', 'nodes', 'sandbox'].forEach(id => { el(id).textContent = '載入中…'; });
     const tenant = currentTenant();
     const get = async path => {
-      const response = await fetch(path, { headers: { 'X-Tenant-Id': tenant } });
+      const response = await fetch(path, { credentials: 'same-origin', headers: { 'X-Tenant-Id': tenant } });
       if (!response.ok) throw new Error('request failed');
       return response.json();
     };

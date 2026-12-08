@@ -42,6 +42,7 @@ from fox3d.infra import (
     utcnow,
 )
 from fox3d.jobs import BlenderJob
+from fox3d.local_admin import LOCAL_ADMIN_TENANT
 from fox3d.media import ARExporter, AssemblyAnimator, BlenderToVideo, Product360Engine, RetailEngine, SyntheticFactory
 from fox3d.ops import (
     DrainController,
@@ -253,13 +254,14 @@ class Platform:
                     "discoverySource": probe.discoverySource,
                 }
             )
-            # Host GPUs are shared by the scheduler but owned by the local admin tenant the
-            # system page sends. Any other X-Tenant-Id can neither list nor control them.
+            # Host GPUs are shared by the scheduler but owned by the local admin tenant
+            # the shipped system authenticator asserts. Any other tenant can neither
+            # list nor control them.
             node = self.register_node(
                 target_key=key,
                 name=str(gpu.get("name") or key),
                 detected=detected,
-                owner_tenant="sonaqueen-home",
+                owner_tenant=LOCAL_ADMIN_TENANT,
             )
             if node.admin_disabled:
                 node.status = "disabled"

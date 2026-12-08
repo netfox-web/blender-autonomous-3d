@@ -17,6 +17,7 @@ from pydantic import ValidationError
 from fox3d.journal import JournalCommitError, SemanticKeyConflictError
 from fox3d.admin import render_admin
 from fox3d.admin_pages import page_routers
+from fox3d.admin_pages.system import install_system_auth
 from fox3d.commerce import ImportValidationError, ProviderDisconnectedError
 from fox3d.contracts import (
     ALLOWED_SOURCES,
@@ -501,6 +502,7 @@ def get_platform() -> Platform:
 
 def create_app(platform: Platform | None = None) -> FastAPI:
     app = FastAPI(title="Blender Autonomous 3D / Product R&D Engine", version="0.1.0")
+    install_system_auth(app)
     if platform is not None:
         global _PLATFORM
         _PLATFORM = platform

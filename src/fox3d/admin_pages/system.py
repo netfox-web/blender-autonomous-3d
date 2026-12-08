@@ -2,18 +2,27 @@
 
 from __future__ import annotations
 
+import hmac
 import json
+import re
+import secrets
 import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
-from fastapi import APIRouter, Body, Depends, Header, HTTPException
+from fastapi import APIRouter, Body, Depends, FastAPI, Header, HTTPException, Request, Response
 from fastapi.responses import HTMLResponse
 
 from fox3d.admin_pages import page_response
 from fox3d.capabilities import FINAL_RENDER_CAPABILITIES, PREVIEW_CAPABILITIES, VIDEO_CAPABILITIES
 from fox3d.infra import AdministrativeDisable, validate_tenant_id
+from fox3d.local_admin import LOCAL_ADMIN_TENANT
+
+# Session cookie for the local console. The value is a process secret, not an identity claim.
+SYSTEM_ADMIN_COOKIE = "fox3d_system_admin"
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1"})
+_AUTH_REQUIRED = "需要經驗證的管理員身分"
 
 FEATURES = {"system": "/admin/system"}
 
@@ -58,9 +67,86 @@ class SystemPrincipal:
     is_admin: bool
 
 
-def authenticated_system_principal() -> SystemPrincipal:
-    """Fail closed until the host application installs an authentication dependency."""
-    raise HTTPException(401, "需要經驗證的管理員身分")
+class LocalAdminAuthProvider:
+    """Process-local session for the administrator at this machine.
+
+    ``create_app`` installs one provider per process. A request is accepted
+    only when its ASGI peer and HTTP Host are local and it presents this
+    process's session cookie. ``X-Tenant-Id``, ``Authorization``, ``X-Forwarded-For``
+    and every other header are ignored here. The principal tenant is
+    ``LOCAL_ADMIN_TENANT``, which also owns detected host nodes.
+
+    The cookie is minted in memory and is lost on restart. Do not place an
+    unauthenticated reverse proxy on loopback in front of this process: the
+    peer address would be the proxy, and every proxied caller would look local.
+    """
+
+    def __init__(self) -> None:
+        self._token = secrets.token_urlsafe(32)
+
+    def __repr__(self) -> str:
+        return "LocalAdminAuthProvider(session=minted)"
+
+    def issue(self, request: Request, response: Response) -> None:
+        if not _is_local_request(request):
+            return
+        response.headers["Cache-Control"] = "no-store"
+        response.set_cookie(
+            SYSTEM_ADMIN_COOKIE,
+            self._token,
+            httponly=True,
+            samesite="strict",
+            path="/api/pages/system",
+            secure=False,
+        )
+
+    def principal(self, request: Request) -> SystemPrincipal:
+        if not _is_local_request(request) or not self._cookie_ok(request):
+            raise HTTPException(401, _AUTH_REQUIRED)
+        return SystemPrincipal(LOCAL_ADMIN_TENANT, True)
+
+    def _cookie_ok(self, request: Request) -> bool:
+        presented = request.cookies.get(SYSTEM_ADMIN_COOKIE)
+        expected = self._token
+        if not isinstance(presented, str) or len(presented) != len(expected):
+            return False
+        return hmac.compare_digest(presented, expected)
+
+
+def install_system_auth(app: FastAPI) -> LocalAdminAuthProvider:
+    """Install the shipped administrator provider. Call once from application startup."""
+    provider = LocalAdminAuthProvider()
+    app.state.system_auth = provider
+    return provider
+
+
+def _is_loopback(request: Request) -> bool:
+    client = request.client
+    if client is None:
+        return False
+    host = client.host
+    return isinstance(host, str) and host in _LOOPBACK_HOSTS
+
+
+def _is_local_request(request: Request) -> bool:
+    # Inspect raw headers: duplicate Host fields must never be resolved by a proxy
+    # or a framework using a different interpretation from this provider.
+    hosts = [value for name, value in request.scope.get("headers", []) if name.lower() == b"host"]
+    if len(hosts) != 1:
+        return False
+    match = re.fullmatch(rb"(?:localhost|127\.0\.0\.1|\[::1\])(?::([0-9]{1,5}))?", hosts[0], re.IGNORECASE)
+    if match is None:
+        return False
+    port = match.group(1)
+    return _is_loopback(request) and (port is None or 1 <= int(port) <= 65535)
+
+
+def authenticated_system_principal(request: Request) -> SystemPrincipal:
+    """Fail closed unless application startup installed the local admin provider."""
+    provider = getattr(request.app.state, "system_auth", None)
+    if not isinstance(provider, LocalAdminAuthProvider):
+        raise HTTPException(401, _AUTH_REQUIRED)
+    return provider.principal(request)
 
 
 def _authorized_tenant(principal: SystemPrincipal, header: str | None) -> str:
@@ -419,13 +505,17 @@ def router(provider: Callable[[], Any]) -> APIRouter:
     r = APIRouter()
 
     @r.get("/admin/system", response_class=HTMLResponse)
-    def system_page() -> HTMLResponse:
-        return page_response("system")
+    def system_page(request: Request) -> HTMLResponse:
+        response = page_response("system")
+        auth = getattr(request.app.state, "system_auth", None)
+        if isinstance(auth, LocalAdminAuthProvider):
+            auth.issue(request, response)
+        return response
 
     @r.get("/api/pages/system/governance")
     def system_governance(
-        x_tenant_id: str | None = Header(default=None),
         principal: SystemPrincipal = Depends(authenticated_system_principal),
+        x_tenant_id: str | None = Header(default=None),
     ) -> dict[str, Any]:
         tenant = _authorized_tenant(principal, x_tenant_id)
         return _governance(provider(), tenant)
@@ -433,9 +523,9 @@ def router(provider: Callable[[], Any]) -> APIRouter:
     @r.post("/api/pages/system/nodes/{target_key}/control")
     def system_node_control(
         target_key: str,
+        principal: SystemPrincipal = Depends(authenticated_system_principal),
         payload: Any = Body(default=None),
         x_tenant_id: str | None = Header(default=None),
-        principal: SystemPrincipal = Depends(authenticated_system_principal),
     ) -> dict[str, Any]:
         tenant = _authorized_tenant(principal, x_tenant_id)
         body = _require_body(payload)

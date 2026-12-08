@@ -6,13 +6,23 @@ import os
 import socket
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from typing import Any
 
 import pytest
-from fastapi import Header
+from fastapi import FastAPI, Header, HTTPException
 from fastapi.testclient import TestClient
+from starlette.requests import Request
 
-from fox3d.admin_pages.system import FEATURES, SystemPrincipal, authenticated_system_principal
+from fox3d.admin_pages.system import (
+    FEATURES,
+    SYSTEM_ADMIN_COOKIE,
+    LocalAdminAuthProvider,
+    SystemPrincipal,
+    authenticated_system_principal,
+    router as system_router,
+)
+from fox3d.local_admin import LOCAL_ADMIN_TENANT
 from fox3d.api import create_app
 from fox3d.blender import HostProbe
 from fox3d.capabilities import BLENDER_PREVIEW
@@ -26,6 +36,7 @@ SIGNATURE_MARKER = "SIGNATURE_MARKER_SHOULD_NOT_LEAK"
 
 
 def _client(platform):  # noqa: ANN001
+    """Tenant-switching test double. The shipped provider is covered separately."""
     app = create_app(platform)
 
     def test_identity(x_tenant_id: str | None = Header(default=None)) -> SystemPrincipal:
@@ -499,7 +510,8 @@ def test_detected_host_nodes_belong_to_the_admin_tenant(platform, monkeypatch: p
     platform.register_detected_workers()
     detected = platform.compute.get("local-5090")
     assert detected is not None
-    assert detected.owner_tenant == "sonaqueen-home"
+    assert LOCAL_ADMIN_TENANT == "sonaqueen-home"
+    assert detected.owner_tenant == LOCAL_ADMIN_TENANT
     assert detected.status == "online"
     client = _client(platform)
     body = {"action": "disable", "reason": "hold", "confirm": True, "idempotencyKey": "detect-disable"}
@@ -545,3 +557,241 @@ def test_authentication_and_spoofed_owner_header_fail_closed(platform):  # noqa:
     app.dependency_overrides[authenticated_system_principal] = lambda: SystemPrincipal("sonaqueen-home", True)
     assert client.get(path, headers=HEADERS).status_code == 200
     assert _control(client, "5080-1", body).status_code == 200
+
+
+def _loopback(app: Any, host: str = "127.0.0.1") -> TestClient:
+    return TestClient(app, base_url="http://127.0.0.1", client=(host, 50000))
+
+
+def _session(app: Any, host: str = "127.0.0.1") -> tuple[TestClient, str]:
+    client = _loopback(app, host)
+    opened = client.get("/admin/system")
+    assert opened.status_code == 200
+    token = opened.cookies.get(SYSTEM_ADMIN_COOKIE)
+    assert isinstance(token, str) and token
+    return client, token
+
+
+def test_shipped_local_admin_session_is_installed_and_fail_closed(platform):  # noqa: ANN001
+    page_js = Path(__file__).resolve().parents[1] / "src/fox3d/static/pages/system.js"
+    script = page_js.read_text(encoding="utf-8")
+    assert "const currentTenant = () => 'sonaqueen-home'" in script
+    assert "localStorage" not in script
+    assert "credentials: 'same-origin'" in script
+    assert LOCAL_ADMIN_TENANT == "sonaqueen-home"
+
+    app = create_app(platform)
+    assert isinstance(app.state.system_auth, LocalAdminAuthProvider)
+    assert "minted" in repr(app.state.system_auth)
+
+    bare = FastAPI()
+    bare.include_router(system_router(lambda: platform))
+    bare_loopback = _loopback(bare)
+    bare_page = bare_loopback.get("/admin/system")
+    assert bare_page.status_code == 200
+    assert SYSTEM_ADMIN_COOKIE not in bare_page.cookies
+    assert bare_loopback.get("/api/pages/system/governance", headers=HEADERS).status_code == 401
+    missing_peer = Request(
+        {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "GET",
+            "scheme": "http",
+            "path": "/api/pages/system/governance",
+            "raw_path": b"/api/pages/system/governance",
+            "query_string": b"",
+            "headers": [],
+            "client": None,
+            "server": ("127.0.0.1", 80),
+            "app": app,
+        }
+    )
+    with pytest.raises(HTTPException) as caught:
+        authenticated_system_principal(missing_peer)
+    assert caught.value.status_code == 401
+    assert caught.value.detail == "需要經驗證的管理員身分"
+
+    outsider = TestClient(app)
+    assert outsider.get("/api/pages/system/governance", headers=HEADERS).status_code == 401
+    assert (
+        outsider.get(
+            "/api/pages/system/governance",
+            headers={**HEADERS, "X-Forwarded-For": "127.0.0.1", "X-Real-IP": "127.0.0.1"},
+        ).status_code
+        == 401
+    )
+
+    admin, token = _session(app)
+    page = admin.get("/admin/system")
+    cookie_header = page.headers.get("set-cookie", "")
+    folded = cookie_header.lower()
+    assert "httponly" in folded
+    assert "samesite=strict" in folded
+    assert "path=/api/pages/system" in folded
+    assert page.headers.get("cache-control") == "no-store"
+    assert token not in page.text
+    assert token not in repr(app.state.system_auth)
+
+    remote_page = TestClient(app, client=("203.0.113.10", 50000)).get("/admin/system")
+    assert remote_page.status_code == 200
+    assert SYSTEM_ADMIN_COOKIE not in remote_page.cookies
+
+    no_cookie = _loopback(app)
+    assert no_cookie.get("/api/pages/system/governance", headers=HEADERS).status_code == 401
+    forged_headers = {
+        **HEADERS,
+        "Authorization": f"Bearer {token}",
+        "X-Forwarded-For": "127.0.0.1",
+    }
+    by_header = no_cookie.get(f"/api/pages/system/governance?{SYSTEM_ADMIN_COOKIE}={token}", headers=forged_headers)
+    assert by_header.status_code == 401
+    assert token not in by_header.text
+    assert "Traceback" not in by_header.text
+    assert by_header.json()["detail"] == "需要經驗證的管理員身分"
+    control_path = "/api/pages/system/nodes/5080-1/control"
+    assert no_cookie.post(control_path, headers=HEADERS, json={"confirm": False}).status_code == 401
+    assert platform.compute.get("5080-1").status == "online"
+
+    governed = admin.get("/api/pages/system/governance", headers=HEADERS)
+    assert governed.status_code == 200
+    assert governed.json()["tenantId"] == LOCAL_ADMIN_TENANT
+    assert any(item["targetKey"] == "5080-1" for item in governed.json()["nodes"])
+    assert token not in governed.text
+    implied = admin.get("/api/pages/system/governance")
+    assert implied.status_code == 200
+    assert implied.json()["tenantId"] == LOCAL_ADMIN_TENANT
+    assert admin.get("/api/pages/system/governance", headers={"X-Tenant-Id": "other-home"}).status_code == 403
+    assert admin.get("/api/pages/system/governance", headers={"X-Tenant-Id": ""}).status_code == 400
+    assert admin.get("/api/pages/system/governance", headers={"X-Tenant-Id": "a/b"}).status_code == 400
+
+    platform.register_node(
+        target_key="foreign-node",
+        name="foreign",
+        detected={"blender": True, "gpuCount": 0},
+        owner_tenant="other-home",
+    )
+    hidden = admin.get("/api/pages/system/governance", headers=HEADERS)
+    assert all(item["targetKey"] != "foreign-node" for item in hidden.json()["nodes"])
+    foreign_body = {"action": "disable", "reason": "steal", "confirm": True, "idempotencyKey": "shipped-foreign"}
+    denied = _control(admin, "foreign-node", foreign_body, headers=HEADERS)
+    assert denied.status_code == 403
+    assert "Traceback" not in denied.text
+    assert platform.compute.get("foreign-node").status == "online"
+    mismatched = {
+        "action": "disable",
+        "reason": "wrong-tenant",
+        "confirm": True,
+        "idempotencyKey": "shipped-body-tenant",
+        "tenantId": "other-home",
+    }
+    assert _control(admin, "5080-1", mismatched).status_code == 403
+    assert platform.compute.get("5080-1").status == "online"
+
+    body = {"action": "disable", "reason": "hold", "confirm": True, "idempotencyKey": "shipped-once"}
+    first = _control(admin, "5080-1", body)
+    assert first.status_code == 200
+    assert first.json()["replayed"] is False
+    assert first.json()["status"] == "disabled"
+    assert first.json()["killed"] is False
+    assert first.json()["liveCnc"] is False
+    replay = _control(admin, "5080-1", body)
+    assert replay.status_code == 200
+    assert replay.json()["replayed"] is True
+    assert replay.json()["status"] == "disabled"
+    conflict = _control(admin, "5080-1", {**body, "reason": "other"})
+    assert conflict.status_code == 409
+    assert platform.compute.get("5080-1").status == "disabled"
+    invalid = _control(admin, "5080-1", {"action": "explode", "reason": "no", "confirm": True, "idempotencyKey": "bad"})
+    assert invalid.status_code == 422
+    assert "Traceback" not in invalid.text
+
+    stolen = TestClient(app, client=("203.0.113.10", 50000))
+    stolen.cookies.set(SYSTEM_ADMIN_COOKIE, token)
+    stolen_response = stolen.get(
+        "/api/pages/system/governance",
+        headers={**HEADERS, "X-Forwarded-For": "127.0.0.1", "Forwarded": "for=127.0.0.1"},
+    )
+    assert stolen_response.status_code == 401
+    assert token not in stolen_response.text
+    for host in ("127.0.0.2", "127.0.0.1.example", "localhost", "0.0.0.0", "::ffff:127.0.0.1"):
+        lookalike = TestClient(app, client=(host, 50000))
+        lookalike.cookies.set(SYSTEM_ADMIN_COOKIE, token)
+        assert lookalike.get("/api/pages/system/governance", headers=HEADERS).status_code == 401
+    wrong = _loopback(app)
+    wrong.cookies.set(SYSTEM_ADMIN_COOKIE, "a" * len(token))
+    assert wrong.get("/api/pages/system/governance", headers=HEADERS).status_code == 401
+    oversized = _loopback(app)
+    oversized.cookies.set(SYSTEM_ADMIN_COOKIE, "a" * 400)
+    assert oversized.get("/api/pages/system/governance", headers=HEADERS).status_code == 401
+
+    ipv6, _ipv6_token = _session(app, "::1")
+    assert ipv6.get("/api/pages/system/governance", headers=HEADERS).status_code == 200
+
+    restarted = create_app(platform)
+    reused = _loopback(restarted)
+    reused.cookies.set(SYSTEM_ADMIN_COOKIE, token)
+    assert reused.get("/api/pages/system/governance", headers=HEADERS).status_code == 401
+    fresh, _fresh_token = _session(restarted)
+    assert fresh.get("/api/pages/system/governance", headers=HEADERS).status_code == 200
+
+
+def test_shipped_local_admin_control_runs_once_under_concurrency(platform):  # noqa: ANN001
+    app = create_app(platform)
+    _admin, token = _session(app)
+    calls = {"drain": 0}
+    orig_drain = platform.drain.request_drain
+
+    def counted_drain(target_key: str, reason: str) -> dict[str, Any]:
+        calls["drain"] += 1
+        return orig_drain(target_key, reason)
+
+    platform.drain.request_drain = counted_drain  # type: ignore[method-assign]
+    body = {"action": "drain", "reason": "once", "confirm": True, "idempotencyKey": "shipped-concurrent"}
+    barrier = threading.Barrier(4)
+
+    def post(_: int) -> Any:
+        client = _loopback(app)
+        client.cookies.set(SYSTEM_ADMIN_COOKIE, token, path="/api/pages/system")
+        barrier.wait()
+        return _control(client, "5090-1", body)
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        responses = list(pool.map(post, range(4)))
+    assert all(response.status_code == 200 for response in responses)
+    assert sum(1 for response in responses if response.json()["replayed"] is False) == 1
+    assert all(response.json()["killed"] is False and response.json()["liveCnc"] is False for response in responses)
+    assert calls == {"drain": 1}
+    assert platform.compute.get("5090-1").status == "draining"
+
+
+@pytest.mark.parametrize("host", ["localhost", "LOCALHOST:8000", "127.0.0.1:1", "[::1]", "[::1]:65535"])
+def test_local_host_allows_session_and_api(platform, host):  # noqa: ANN001
+    client = _loopback(create_app(platform))
+    page = client.get("/admin/system", headers={"host": host})
+    assert SYSTEM_ADMIN_COOKIE in page.cookies
+    assert client.get("/api/pages/system/governance", headers={"host": host}).status_code == 200
+
+
+@pytest.mark.parametrize("host", [
+    "evil.example", "localhost.evil.example", "127.0.0.1.evil.example", "127.0.0.2",
+    "localhost:0", "localhost:65536", "localhost:", "localhost:abc", "localhost@evil.example",
+    "localhost, evil.example", "::1", "", " localhost", "localhost.",
+])
+def test_untrusted_host_cannot_issue_or_use_session(platform, host):  # noqa: ANN001
+    app = create_app(platform)
+    admin, token = _session(app)
+    page = admin.get("/admin/system", headers={"host": host})
+    assert SYSTEM_ADMIN_COOKIE not in page.cookies
+    assert admin.get("/api/pages/system/governance", headers={"host": host}).status_code == 401
+    body = {"action": "disable", "reason": "test", "confirm": True, "idempotencyKey": "bad-host"}
+    assert admin.post("/api/pages/system/nodes/5080-1/control", headers={"host": host}, json=body).status_code == 401
+    assert platform.compute.get("5080-1").status == "online"
+    assert token
+
+
+def test_duplicate_host_cannot_issue_or_use_session(platform):  # noqa: ANN001
+    client, _ = _session(create_app(platform))
+    headers = [("host", "127.0.0.1"), ("host", "evil.example")]
+    assert SYSTEM_ADMIN_COOKIE not in client.get("/admin/system", headers=headers).cookies
+    assert client.get("/api/pages/system/governance", headers=headers).status_code == 401
