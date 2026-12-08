@@ -193,20 +193,22 @@ def record_render_recipe_usage(
                 ).fetchone()
                 if row is None:
                     registry_recipe = plat.recipes.get(recipe_id)
-                    if not registry_recipe:
+                    if not registry_recipe or registry_recipe.tenant_id not in {"system", tenant_id}:
                         return
-                    if registry_recipe.tenant_id != "system" and registry_recipe.tenant_id != tenant_id:
+                    if registry_recipe.tenant_id == "system":
+                        inserted = db.execute(
+                            "INSERT OR IGNORE INTO render_recipe_usage VALUES (?, ?, ?)",
+                            (tenant_id, recipe_id, job_id),
+                        )
+                        if inserted.rowcount:
+                            plat.recipes.record_usage(recipe_id, success=success)
                         return
-                    inserted = db.execute(
-                        "INSERT OR IGNORE INTO render_recipe_usage VALUES (?, ?, ?)",
-                        (tenant_id, recipe_id, job_id),
-                    )
-                    if inserted.rowcount:
-                        plat.recipes.record_usage(recipe_id, success=success)
-                    return
-                recipe = _recipe_from_dict(json.loads(row[0]))
-                if recipe.tenant_id != tenant_id or recipe.recipe_id != recipe_id:
-                    return
+                    # Snapshot the tenant recipe so the job marker and counters commit together.
+                    recipe = _recipe_from_dict(asdict(registry_recipe))
+                else:
+                    recipe = _recipe_from_dict(json.loads(row[0]))
+                    if recipe.tenant_id != tenant_id or recipe.recipe_id != recipe_id:
+                        return
                 inserted = db.execute(
                     "INSERT OR IGNORE INTO render_recipe_usage VALUES (?, ?, ?)",
                     (tenant_id, recipe_id, job_id),
@@ -215,6 +217,10 @@ def record_render_recipe_usage(
                     recipe.usage_count += 1
                     recipe.success_count += int(success)
                     _persist_recipe(db, recipe)
+            existing = plat.recipes.get(recipe_id)
+            if existing and existing.tenant_id == tenant_id:
+                existing.usage_count = max(existing.usage_count, recipe.usage_count)
+                existing.success_count = max(existing.success_count, recipe.success_count)
             _safe_upsert_registry(plat.recipes, recipe)
 
 
