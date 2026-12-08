@@ -490,4 +490,8 @@ def router(provider: Callable[[], Any]) -> APIRouter:
             raise HTTPException(404, "找不到媒體計畫")
         return _load_json_dict(str(row[0]))
 
+    from fox3d.render_studio_recipes import attach_studio_recipe_routes
+
+    attach_studio_recipe_routes(router, provider)
+
     return router
