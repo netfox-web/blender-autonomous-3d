@@ -172,7 +172,7 @@ def test_render_recorded_usage_persists_across_restart(platform: Platform) -> No
         },
     )
     recipe_id = created.json()["recipeId"]
-    record_render_recipe_usage(platform, recipe_id, success=True)
+    record_render_recipe_usage(platform, TENANT_A, recipe_id, success=True, job_id="job-1")
 
     restarted = Platform(root=platform.root, mock_blender=True)
     restarted_client = TestClient(create_app(restarted))
@@ -439,3 +439,85 @@ def test_recipe_updates_across_processes(platform: Platform) -> None:
     usage = client.post(f"{INTEL}/{rid}/usage", headers=H_A, json={"idempotencyKey": "parent-use", "success": True})
     assert usage.json()["usageCount"] == 2
     assert client.post(f"/api/pages/render/recipe-research/{rid}/promote", headers=H_A, json={"to": "CANDIDATE"}).status_code == 422
+
+
+def test_render_usage_tenant_restart_and_concurrent_workers(platform: Platform) -> None:
+    twin = _create_twin(platform, tenant=TENANT_B, sku="RENDER-USAGE")
+    client = TestClient(create_app(platform))
+    response = client.post(MATERIAL, headers=H_B, json={
+        "twinId": twin["twinId"], "images": [], "metadata": {}, "idempotencyKey": "render-usage"
+    })
+    assert response.status_code == 200
+    recipe_id = response.json()["recipeId"]
+    workers = [Platform(root=platform.root, mock_blender=True) for _ in range(3)]
+    # The first worker has not hydrated its registry since restart.
+    foreign = workers[0].execute_job(workers[0].submit_job({
+        "tenantId": TENANT_A, "jobType": "BLENDER_PREVIEW", "recipeId": recipe_id,
+    }))
+    assert foreign["status"] in {"succeeded", "completed"}
+    owned = workers[1].execute_job(workers[1].submit_job({
+        "tenantId": TENANT_B, "jobType": "BLENDER_PREVIEW", "recipeId": recipe_id,
+    }))
+    assert owned["status"] in {"succeeded", "completed"}
+    # Preload stale copies, then promote from a different instance.
+    for worker in workers:
+        ensure_hydrated(worker)
+    promoted = client.post(f"/api/pages/render/recipe-research/{recipe_id}/promote", headers=H_B, json={"to": "CANDIDATE"})
+    assert promoted.status_code == 200, promoted.text
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        list(pool.map(lambda i: record_render_recipe_usage(
+            workers[i], TENANT_B, recipe_id, success=True, job_id=f"parallel-{i}"
+        ), range(3)))
+    record_render_recipe_usage(workers[0], TENANT_B, recipe_id, success=True, job_id="parallel-0")
+    record_render_recipe_usage(workers[2], TENANT_B, recipe_id, success=False, job_id="sequential")
+    fresh = Platform(root=platform.root, mock_blender=True)
+    ensure_hydrated(fresh)
+    recipe = fresh.recipes.get(recipe_id)
+    assert recipe is not None
+    assert (recipe.usage_count, recipe.success_count, recipe.status) == (5, 4, "CANDIDATE")
+
+
+def test_render_usage_database_failure_finishes_and_releases(platform: Platform, monkeypatch: pytest.MonkeyPatch) -> None:
+    import sqlite3
+    import fox3d.render_studio_recipes as studio_recipes
+
+    def fail(*args: Any, **kwargs: Any) -> None:
+        raise sqlite3.OperationalError("simulated write failure")
+
+    released: list[str] = []
+    original_release = platform._release
+
+    def release(job: dict[str, Any]) -> None:
+        released.append(job["jobId"])
+        original_release(job)
+
+    twin = _create_twin(platform, sku="FAIL-RECIPE")
+    client = TestClient(create_app(platform))
+    created = client.post(MATERIAL, headers=H_A, json={
+        "twinId": twin["twinId"], "images": [], "metadata": {}, "idempotencyKey": "fail-write"
+    })
+    assert created.status_code == 200
+    recipe_id = created.json()["recipeId"]
+    monkeypatch.setattr(studio_recipes, "_persist_recipe", fail)
+    monkeypatch.setattr(platform, "_release", release)
+    job = platform.submit_job({"tenantId": TENANT_A, "jobType": "BLENDER_PREVIEW", "recipeId": recipe_id})
+    result = platform.execute_job(job)
+    assert result["status"] in {"succeeded", "completed"}
+    saved = platform.queue.get(job["jobId"])
+    assert saved is not None
+    assert saved["status"] in {"succeeded", "completed"}
+    assert released == [job["jobId"]]
+    assert result["output"]
+    monkeypatch.undo()
+    record_render_recipe_usage(platform, TENANT_A, recipe_id, success=True, job_id=job["jobId"])
+    ensure_hydrated(platform)
+    recipe = platform.recipes.get(recipe_id)
+    assert recipe is not None and recipe.usage_count == 1
+
+
+def test_system_recipe_usage_remains_available(platform: Platform) -> None:
+    recipe = next(r for r in platform.recipes.find(tenant_id=TENANT_A) if r.tenant_id == "system")
+    initial = recipe.usage_count
+    record_render_recipe_usage(platform, TENANT_A, recipe.recipe_id, success=True, job_id="system-job")
+    record_render_recipe_usage(platform, TENANT_A, recipe.recipe_id, success=True, job_id="system-job")
+    assert recipe.usage_count == initial + 1

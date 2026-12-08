@@ -170,19 +170,49 @@ def ensure_hydrated(plat: Any) -> None:
             _refresh_registry(db, plat)
 
 
-def record_render_recipe_usage(plat: Any, recipe_id: str, *, success: bool) -> None:
-    """Record successful render usage in memory and persist tenant recipes to SQLite."""
-    plat.recipes.record_usage(recipe_id, success=success)
-    recipe = plat.recipes.get(recipe_id)
-    if not recipe or recipe.tenant_id == "system":
-        return
+def record_render_recipe_usage(
+    plat: Any, tenant_id: str, recipe_id: str, *, success: bool, job_id: str
+) -> None:
+    """Apply a job's usage once to the latest tenant-owned persisted recipe."""
     db_path = _db_path(plat)
     with _db_lock(db_path), FileLock(db_path.with_suffix(".lock")):
         with closing(sqlite3.connect(db_path, timeout=30)) as db:
             _ensure_schema(db)
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS render_recipe_usage (
+                    tenant TEXT NOT NULL, recipe_id TEXT NOT NULL, job_id TEXT NOT NULL,
+                    PRIMARY KEY (tenant, recipe_id, job_id)
+                )
+            """)
+            db.commit()
             with db:
                 db.execute("BEGIN IMMEDIATE")
-                _persist_recipe(db, recipe)
+                row = db.execute(
+                    "SELECT data FROM tenant_recipes WHERE tenant = ? AND recipe_id = ?",
+                    (tenant_id, recipe_id),
+                ).fetchone()
+                if row is None:
+                    system_recipe = plat.recipes.get(recipe_id)
+                    if system_recipe and system_recipe.tenant_id == "system":
+                        inserted = db.execute(
+                            "INSERT OR IGNORE INTO render_recipe_usage VALUES (?, ?, ?)",
+                            (tenant_id, recipe_id, job_id),
+                        )
+                        if inserted.rowcount:
+                            plat.recipes.record_usage(recipe_id, success=success)
+                    return
+                recipe = _recipe_from_dict(json.loads(row[0]))
+                if recipe.tenant_id != tenant_id or recipe.recipe_id != recipe_id:
+                    return
+                inserted = db.execute(
+                    "INSERT OR IGNORE INTO render_recipe_usage VALUES (?, ?, ?)",
+                    (tenant_id, recipe_id, job_id),
+                )
+                if inserted.rowcount:
+                    recipe.usage_count += 1
+                    recipe.success_count += int(success)
+                    _persist_recipe(db, recipe)
+            _safe_upsert_registry(plat.recipes, recipe)
 
 
 def _require_nonempty_str(body: dict[str, Any], field: str) -> str:
