@@ -8,6 +8,7 @@ from fox3d.storelock import FileLock
 import json
 import logging
 import os
+import sqlite3
 import threading
 from pathlib import Path
 from typing import Any, Literal, cast
@@ -568,7 +569,14 @@ class Platform:
             )
         )
         if job.get("recipeId"):
-            self.recipes.record_usage(job["recipeId"], success=True)
+            from fox3d.render_studio_recipes import record_render_recipe_usage
+
+            try:
+                record_render_recipe_usage(
+                    self, str(job["tenantId"]), str(job["recipeId"]), success=True, job_id=str(job["jobId"])
+                )
+            except (OSError, sqlite3.Error, TimeoutError):
+                logger.exception("Could not record render recipe usage for job %s", job["jobId"])
         terminal: Literal["completed", "succeeded"] = "completed" if not result.used_mock else "succeeded"
         try:
             self.queue.set_status(job["jobId"], terminal, output=output, progress=1.0)

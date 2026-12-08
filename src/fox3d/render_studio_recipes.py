@@ -19,7 +19,7 @@ from fox3d.rd import HeuristicVisionProvider, VisionJudge
 from fox3d.recipes import BlenderRecipeResearchAgent, RecipeIntelligence, _RESEARCH_PROMOTE_TARGETS
 from fox3d.scene import STUDIO_PRESETS
 from fox3d.storelock import FileLock
-from fox3d.studio import CAMERA_RECIPES, LIGHTING_RECIPES, MATERIAL_BSDF, MaterialEngine
+from fox3d.studio import CAMERA_RECIPES, LIGHTING_RECIPES, MATERIAL_BSDF
 
 _MAX_FIELD_LEN = 200
 _MAX_IMAGES = 8
@@ -112,12 +112,25 @@ def _recipe_to_json(recipe: Recipe) -> str:
     return json.dumps(asdict(recipe), ensure_ascii=False)
 
 
+def _merge_usage_counters(registry: RecipeRegistry, recipe: Recipe) -> Recipe:
+    """Keep in-memory render/API usage tallies when SQLite refresh loads older rows."""
+    existing = registry.get(recipe.recipe_id)
+    if not existing:
+        return recipe
+    if existing.usage_count > recipe.usage_count:
+        recipe.usage_count = existing.usage_count
+    if existing.success_count > recipe.success_count:
+        recipe.success_count = existing.success_count
+    return recipe
+
+
 def _safe_upsert_registry(registry: RecipeRegistry, recipe: Recipe) -> None:
     if recipe.tenant_id == "system":
         return
     existing = registry.get(recipe.recipe_id)
     if existing and existing.tenant_id == "system" and existing.status == "PRODUCTION":
         return
+    recipe = _merge_usage_counters(registry, recipe)
     try:
         version = recipe.version
         registry.upsert(recipe)
@@ -155,6 +168,51 @@ def ensure_hydrated(plat: Any) -> None:
             _ensure_schema(db)
             db.commit()
             _refresh_registry(db, plat)
+
+
+def record_render_recipe_usage(
+    plat: Any, tenant_id: str, recipe_id: str, *, success: bool, job_id: str
+) -> None:
+    """Apply a job's usage once to the latest tenant-owned persisted recipe."""
+    db_path = _db_path(plat)
+    with _db_lock(db_path), FileLock(db_path.with_suffix(".lock")):
+        with closing(sqlite3.connect(db_path, timeout=30)) as db:
+            _ensure_schema(db)
+            db.execute("""
+                CREATE TABLE IF NOT EXISTS render_recipe_usage (
+                    tenant TEXT NOT NULL, recipe_id TEXT NOT NULL, job_id TEXT NOT NULL,
+                    PRIMARY KEY (tenant, recipe_id, job_id)
+                )
+            """)
+            db.commit()
+            with db:
+                db.execute("BEGIN IMMEDIATE")
+                row = db.execute(
+                    "SELECT data FROM tenant_recipes WHERE tenant = ? AND recipe_id = ?",
+                    (tenant_id, recipe_id),
+                ).fetchone()
+                if row is None:
+                    system_recipe = plat.recipes.get(recipe_id)
+                    if system_recipe and system_recipe.tenant_id == "system":
+                        inserted = db.execute(
+                            "INSERT OR IGNORE INTO render_recipe_usage VALUES (?, ?, ?)",
+                            (tenant_id, recipe_id, job_id),
+                        )
+                        if inserted.rowcount:
+                            plat.recipes.record_usage(recipe_id, success=success)
+                    return
+                recipe = _recipe_from_dict(json.loads(row[0]))
+                if recipe.tenant_id != tenant_id or recipe.recipe_id != recipe_id:
+                    return
+                inserted = db.execute(
+                    "INSERT OR IGNORE INTO render_recipe_usage VALUES (?, ?, ?)",
+                    (tenant_id, recipe_id, job_id),
+                )
+                if inserted.rowcount:
+                    recipe.usage_count += 1
+                    recipe.success_count += int(success)
+                    _persist_recipe(db, recipe)
+            _safe_upsert_registry(plat.recipes, recipe)
 
 
 def _require_nonempty_str(body: dict[str, Any], field: str) -> str:
@@ -341,8 +399,7 @@ def attach_studio_recipe_routes(router: APIRouter, provider: Callable[[], Any]) 
                             raise HTTPException(409, "idempotencyKey 已使用")
                         return json.loads(str(prev[1]))
 
-                    engine = MaterialEngine(plat.recipes, gateway=None)
-                    result = engine.suggest(
+                    result = plat.materials.suggest(
                         tenant_id=tenant,
                         images=images,
                         metadata=metadata,
