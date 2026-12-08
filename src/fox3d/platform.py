@@ -568,7 +568,9 @@ class Platform:
             )
         )
         if job.get("recipeId"):
-            self.recipes.record_usage(job["recipeId"], success=True)
+            from fox3d.render_studio_recipes import record_render_recipe_usage
+
+            record_render_recipe_usage(self, str(job["recipeId"]), success=True)
         terminal: Literal["completed", "succeeded"] = "completed" if not result.used_mock else "succeeded"
         try:
             self.queue.set_status(job["jobId"], terminal, output=output, progress=1.0)
