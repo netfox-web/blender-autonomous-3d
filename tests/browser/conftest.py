@@ -15,7 +15,6 @@ import pytest
 import uvicorn
 from playwright.sync_api import Browser, sync_playwright
 
-from fox3d.admin_pages.system import SystemPrincipal, authenticated_system_principal
 from fox3d.api import create_app
 from fox3d.features import resolved_features
 from fox3d.platform import Platform
@@ -181,7 +180,6 @@ def admin_server(tmp_path_factory: pytest.TempPathFactory) -> Generator[dict[str
     restore_globals = seed_xss_fixture(platform)
     port = _free_port()
     app = create_app(platform)
-    app.dependency_overrides[authenticated_system_principal] = lambda: SystemPrincipal(TENANT, True)
     config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="error")
     server = uvicorn.Server(config)
     thread = threading.Thread(target=server.run, name="admin-browser-uvicorn", daemon=True)
