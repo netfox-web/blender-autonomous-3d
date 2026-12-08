@@ -13,7 +13,7 @@ from fastapi.testclient import TestClient
 from fox3d.api import create_app
 from fox3d.infra import Recipe
 from fox3d.platform import Platform
-from fox3d.render_studio_recipes import ensure_hydrated
+from fox3d.render_studio_recipes import ensure_hydrated, record_render_recipe_usage
 from fox3d.studio import MaterialEngine
 
 TENANT_A = "tenant-a"
@@ -115,6 +115,73 @@ def test_material_suggestions_idempotent_and_concurrent(
         json={**payload, "images": ["https://example.invalid/other.png"]},
     )
     assert conflict.status_code == 409
+
+
+def test_material_suggestions_honor_material_hint(platform: Platform) -> None:
+    twin = _create_twin(platform, sku="SQ-GLASS-HINT")
+    client = TestClient(create_app(platform))
+    created = client.post(
+        MATERIAL,
+        headers=H_A,
+        json={
+            "twinId": twin["twinId"],
+            "images": [],
+            "metadata": {"materialHint": "glass"},
+            "idempotencyKey": "glass-hint-1",
+        },
+    )
+    assert created.status_code == 200
+    body = created.json()
+    assert body["suggested"] == "glass"
+
+
+def test_render_recorded_usage_survives_registry_refresh(platform: Platform) -> None:
+    twin = _create_twin(platform, sku="SQ-USAGE-REFRESH")
+    client = TestClient(create_app(platform))
+    created = client.post(
+        MATERIAL,
+        headers=H_A,
+        json={
+            "twinId": twin["twinId"],
+            "images": [],
+            "metadata": {},
+            "idempotencyKey": "usage-refresh-1",
+        },
+    )
+    assert created.status_code == 200
+    recipe_id = created.json()["recipeId"]
+
+    platform.recipes.record_usage(recipe_id, success=True)
+    intel = client.get(INTEL, headers=H_A, params={"limit": 100})
+    assert intel.status_code == 200
+    row = next(r for r in intel.json()["items"] if r["recipeId"] == recipe_id)
+    assert row["usageCount"] == 1
+
+
+def test_render_recorded_usage_persists_across_restart(platform: Platform) -> None:
+    twin = _create_twin(platform, sku="SQ-USAGE-RESTART")
+    client = TestClient(create_app(platform))
+    created = client.post(
+        MATERIAL,
+        headers=H_A,
+        json={
+            "twinId": twin["twinId"],
+            "images": [],
+            "metadata": {},
+            "idempotencyKey": "usage-restart-1",
+        },
+    )
+    recipe_id = created.json()["recipeId"]
+    record_render_recipe_usage(platform, recipe_id, success=True)
+
+    restarted = Platform(root=platform.root, mock_blender=True)
+    restarted_client = TestClient(create_app(restarted))
+    row = next(
+        r
+        for r in restarted_client.get(INTEL, headers=H_A, params={"limit": 100}).json()["items"]
+        if r["recipeId"] == recipe_id
+    )
+    assert row["usageCount"] == 1
 
 
 def test_material_suggestions_persist_across_restart(platform: Platform) -> None:
