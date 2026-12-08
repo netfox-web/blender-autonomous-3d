@@ -521,3 +521,97 @@ def test_system_recipe_usage_remains_available(platform: Platform) -> None:
     record_render_recipe_usage(platform, TENANT_A, recipe.recipe_id, success=True, job_id="system-job")
     record_render_recipe_usage(platform, TENANT_A, recipe.recipe_id, success=True, job_id="system-job")
     assert recipe.usage_count == initial + 1
+
+
+def test_in_memory_tenant_recipe_render_usage_accounted(platform: Platform) -> None:
+    """Recipes registered only in plat.recipes still get render usage when not yet persisted."""
+    recipe = Recipe(
+        recipe_id="material:in-memory-only",
+        recipe_key="in.memory",
+        recipe_type="MATERIAL",
+        tenant_id=TENANT_A,
+        configuration={},
+        name="In memory",
+    )
+    platform.recipes.upsert(recipe)
+    record_render_recipe_usage(platform, TENANT_A, recipe.recipe_id, success=True, job_id="mem-job-1")
+    record_render_recipe_usage(platform, TENANT_A, recipe.recipe_id, success=False, job_id="mem-job-2")
+    record_render_recipe_usage(platform, TENANT_A, recipe.recipe_id, success=True, job_id="mem-job-1")
+    current = platform.recipes.get(recipe.recipe_id)
+    assert current is not None and (current.usage_count, current.success_count) == (2, 1)
+
+    record_render_recipe_usage(platform, TENANT_B, recipe.recipe_id, success=True, job_id="foreign-job")
+    current = platform.recipes.get(recipe.recipe_id)
+    assert current is not None and current.usage_count == 2
+
+
+def test_in_memory_recipe_usage_shared_and_restored(platform: Platform) -> None:
+    def register(worker: Platform) -> Recipe:
+        recipe = Recipe(
+            recipe_id="material:shared-memory", recipe_key="shared.memory",
+            recipe_type="MATERIAL", tenant_id=TENANT_A,
+        )
+        worker.recipes.upsert(recipe)
+        return recipe
+
+    other = Platform(root=platform.root, mock_blender=True)
+    register(platform)
+    register(other)
+    record_render_recipe_usage(platform, TENANT_A, "material:shared-memory", success=True, job_id="one")
+    record_render_recipe_usage(other, TENANT_A, "material:shared-memory", success=False, job_id="one")
+    current = other.recipes.get("material:shared-memory")
+    assert current is not None and (current.usage_count, current.success_count) == (1, 1)
+    record_render_recipe_usage(other, TENANT_A, "material:shared-memory", success=False, job_id="two")
+    ensure_hydrated(platform)
+    current = platform.recipes.get("material:shared-memory")
+    assert current is not None and (current.usage_count, current.success_count) == (2, 1)
+
+    restarted = Platform(root=platform.root, mock_blender=True)
+    register(restarted)
+    record_render_recipe_usage(restarted, TENANT_A, "material:shared-memory", success=True, job_id="two")
+    current = restarted.recipes.get("material:shared-memory")
+    assert current is not None and (current.usage_count, current.success_count) == (2, 1)
+    record_render_recipe_usage(restarted, TENANT_B, "material:shared-memory", success=True, job_id="foreign")
+    ensure_hydrated(restarted)
+    current = restarted.recipes.get("material:shared-memory")
+    assert current is not None and (current.usage_count, current.success_count) == (2, 1)
+
+
+def test_in_memory_recipe_usage_rolls_back_marker_on_write_failure(
+    platform: Platform, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sqlite3
+    import fox3d.render_studio_recipes as studio_recipes
+
+    recipe = Recipe(recipe_id="material:rollback", recipe_key="rollback", recipe_type="MATERIAL", tenant_id=TENANT_A)
+    platform.recipes.upsert(recipe)
+    original = studio_recipes._persist_recipe
+
+    def fail(db: Any, recipe: Recipe) -> None:
+        raise sqlite3.OperationalError("simulated write failure")
+
+    monkeypatch.setattr(studio_recipes, "_persist_recipe", fail)
+    with pytest.raises(sqlite3.OperationalError):
+        record_render_recipe_usage(platform, TENANT_A, recipe.recipe_id, success=True, job_id="retry")
+    assert (recipe.usage_count, recipe.success_count) == (0, 0)
+    monkeypatch.setattr(studio_recipes, "_persist_recipe", original)
+    record_render_recipe_usage(platform, TENANT_A, recipe.recipe_id, success=True, job_id="retry")
+    current = platform.recipes.get(recipe.recipe_id)
+    assert current is not None and (current.usage_count, current.success_count) == (1, 1)
+
+
+def test_in_memory_recipe_concurrent_first_job_is_counted_once(platform: Platform) -> None:
+    workers = [platform, Platform(root=platform.root, mock_blender=True)]
+    for worker in workers:
+        worker.recipes.upsert(Recipe(
+            recipe_id="material:concurrent-memory", recipe_key="concurrent.memory",
+            recipe_type="MATERIAL", tenant_id=TENANT_A,
+        ))
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        list(pool.map(lambda worker: record_render_recipe_usage(
+            worker, TENANT_A, "material:concurrent-memory", success=True, job_id="same-job"
+        ), workers))
+    for worker in workers:
+        ensure_hydrated(worker)
+        recipe = worker.recipes.get("material:concurrent-memory")
+        assert recipe is not None and (recipe.usage_count, recipe.success_count) == (1, 1)
