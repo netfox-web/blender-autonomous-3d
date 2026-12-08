@@ -192,14 +192,17 @@ def record_render_recipe_usage(
                     (tenant_id, recipe_id),
                 ).fetchone()
                 if row is None:
-                    system_recipe = plat.recipes.get(recipe_id)
-                    if system_recipe and system_recipe.tenant_id == "system":
-                        inserted = db.execute(
-                            "INSERT OR IGNORE INTO render_recipe_usage VALUES (?, ?, ?)",
-                            (tenant_id, recipe_id, job_id),
-                        )
-                        if inserted.rowcount:
-                            plat.recipes.record_usage(recipe_id, success=success)
+                    registry_recipe = plat.recipes.get(recipe_id)
+                    if not registry_recipe:
+                        return
+                    if registry_recipe.tenant_id != "system" and registry_recipe.tenant_id != tenant_id:
+                        return
+                    inserted = db.execute(
+                        "INSERT OR IGNORE INTO render_recipe_usage VALUES (?, ?, ?)",
+                        (tenant_id, recipe_id, job_id),
+                    )
+                    if inserted.rowcount:
+                        plat.recipes.record_usage(recipe_id, success=success)
                     return
                 recipe = _recipe_from_dict(json.loads(row[0]))
                 if recipe.tenant_id != tenant_id or recipe.recipe_id != recipe_id:

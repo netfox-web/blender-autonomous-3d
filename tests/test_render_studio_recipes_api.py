@@ -521,3 +521,24 @@ def test_system_recipe_usage_remains_available(platform: Platform) -> None:
     record_render_recipe_usage(platform, TENANT_A, recipe.recipe_id, success=True, job_id="system-job")
     record_render_recipe_usage(platform, TENANT_A, recipe.recipe_id, success=True, job_id="system-job")
     assert recipe.usage_count == initial + 1
+
+
+def test_in_memory_tenant_recipe_render_usage_accounted(platform: Platform) -> None:
+    """Recipes registered only in plat.recipes still get render usage when not yet persisted."""
+    recipe = Recipe(
+        recipe_id="material:in-memory-only",
+        recipe_key="in.memory",
+        recipe_type="MATERIAL",
+        tenant_id=TENANT_A,
+        configuration={},
+        name="In memory",
+    )
+    platform.recipes.upsert(recipe)
+    record_render_recipe_usage(platform, TENANT_A, recipe.recipe_id, success=True, job_id="mem-job-1")
+    record_render_recipe_usage(platform, TENANT_A, recipe.recipe_id, success=False, job_id="mem-job-2")
+    record_render_recipe_usage(platform, TENANT_A, recipe.recipe_id, success=True, job_id="mem-job-1")
+    assert recipe.usage_count == 2
+    assert recipe.success_count == 1
+
+    record_render_recipe_usage(platform, TENANT_B, recipe.recipe_id, success=True, job_id="foreign-job")
+    assert recipe.usage_count == 2
