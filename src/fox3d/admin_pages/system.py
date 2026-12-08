@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hmac
 import json
+import re
 import secrets
 import threading
 from collections.abc import Callable
@@ -70,8 +71,8 @@ class LocalAdminAuthProvider:
     """Process-local session for the administrator at this machine.
 
     ``create_app`` installs one provider per process. A request is accepted
-    only when its ASGI peer is loopback and it presents this process's
-    session cookie. ``X-Tenant-Id``, ``Authorization``, ``X-Forwarded-For``
+    only when its ASGI peer and HTTP Host are local and it presents this
+    process's session cookie. ``X-Tenant-Id``, ``Authorization``, ``X-Forwarded-For``
     and every other header are ignored here. The principal tenant is
     ``LOCAL_ADMIN_TENANT``, which also owns detected host nodes.
 
@@ -87,7 +88,7 @@ class LocalAdminAuthProvider:
         return "LocalAdminAuthProvider(session=minted)"
 
     def issue(self, request: Request, response: Response) -> None:
-        if not _is_loopback(request):
+        if not _is_local_request(request):
             return
         response.headers["Cache-Control"] = "no-store"
         response.set_cookie(
@@ -100,7 +101,7 @@ class LocalAdminAuthProvider:
         )
 
     def principal(self, request: Request) -> SystemPrincipal:
-        if not _is_loopback(request) or not self._cookie_ok(request):
+        if not _is_local_request(request) or not self._cookie_ok(request):
             raise HTTPException(401, _AUTH_REQUIRED)
         return SystemPrincipal(LOCAL_ADMIN_TENANT, True)
 
@@ -125,6 +126,19 @@ def _is_loopback(request: Request) -> bool:
         return False
     host = client.host
     return isinstance(host, str) and host in _LOOPBACK_HOSTS
+
+
+def _is_local_request(request: Request) -> bool:
+    # Inspect raw headers: duplicate Host fields must never be resolved by a proxy
+    # or a framework using a different interpretation from this provider.
+    hosts = [value for name, value in request.scope.get("headers", []) if name.lower() == b"host"]
+    if len(hosts) != 1:
+        return False
+    match = re.fullmatch(rb"(?:localhost|127\.0\.0\.1|\[::1\])(?::([0-9]{1,5}))?", hosts[0], re.IGNORECASE)
+    if match is None:
+        return False
+    port = match.group(1)
+    return _is_loopback(request) and (port is None or 1 <= int(port) <= 65535)
 
 
 def authenticated_system_principal(request: Request) -> SystemPrincipal:

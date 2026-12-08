@@ -560,7 +560,7 @@ def test_authentication_and_spoofed_owner_header_fail_closed(platform):  # noqa:
 
 
 def _loopback(app: Any, host: str = "127.0.0.1") -> TestClient:
-    return TestClient(app, client=(host, 50000))
+    return TestClient(app, base_url="http://127.0.0.1", client=(host, 50000))
 
 
 def _session(app: Any, host: str = "127.0.0.1") -> tuple[TestClient, str]:
@@ -763,3 +763,35 @@ def test_shipped_local_admin_control_runs_once_under_concurrency(platform):  # n
     assert all(response.json()["killed"] is False and response.json()["liveCnc"] is False for response in responses)
     assert calls == {"drain": 1}
     assert platform.compute.get("5090-1").status == "draining"
+
+
+@pytest.mark.parametrize("host", ["localhost", "LOCALHOST:8000", "127.0.0.1:1", "[::1]", "[::1]:65535"])
+def test_local_host_allows_session_and_api(platform, host):  # noqa: ANN001
+    client = _loopback(create_app(platform))
+    page = client.get("/admin/system", headers={"host": host})
+    assert SYSTEM_ADMIN_COOKIE in page.cookies
+    assert client.get("/api/pages/system/governance", headers={"host": host}).status_code == 200
+
+
+@pytest.mark.parametrize("host", [
+    "evil.example", "localhost.evil.example", "127.0.0.1.evil.example", "127.0.0.2",
+    "localhost:0", "localhost:65536", "localhost:", "localhost:abc", "localhost@evil.example",
+    "localhost, evil.example", "::1", "", " localhost", "localhost.",
+])
+def test_untrusted_host_cannot_issue_or_use_session(platform, host):  # noqa: ANN001
+    app = create_app(platform)
+    admin, token = _session(app)
+    page = admin.get("/admin/system", headers={"host": host})
+    assert SYSTEM_ADMIN_COOKIE not in page.cookies
+    assert admin.get("/api/pages/system/governance", headers={"host": host}).status_code == 401
+    body = {"action": "disable", "reason": "test", "confirm": True, "idempotencyKey": "bad-host"}
+    assert admin.post("/api/pages/system/nodes/5080-1/control", headers={"host": host}, json=body).status_code == 401
+    assert platform.compute.get("5080-1").status == "online"
+    assert token
+
+
+def test_duplicate_host_cannot_issue_or_use_session(platform):  # noqa: ANN001
+    client, _ = _session(create_app(platform))
+    headers = [("host", "127.0.0.1"), ("host", "evil.example")]
+    assert SYSTEM_ADMIN_COOKIE not in client.get("/admin/system", headers=headers).cookies
+    assert client.get("/api/pages/system/governance", headers=headers).status_code == 401
