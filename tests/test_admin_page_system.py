@@ -795,3 +795,74 @@ def test_duplicate_host_cannot_issue_or_use_session(platform):  # noqa: ANN001
     headers = [("host", "127.0.0.1"), ("host", "evil.example")]
     assert SYSTEM_ADMIN_COOKIE not in client.get("/admin/system", headers=headers).cookies
     assert client.get("/api/pages/system/governance", headers=headers).status_code == 401
+
+
+def _cookie_request(app: Any, cookie: bytes) -> Request:
+    return Request(
+        {
+            "type": "http",
+            "asgi": {"version": "3.0"},
+            "http_version": "1.1",
+            "method": "GET",
+            "scheme": "http",
+            "path": "/api/pages/system/governance",
+            "raw_path": b"/api/pages/system/governance",
+            "query_string": b"",
+            "headers": [(b"host", b"127.0.0.1"), (b"cookie", cookie)],
+            "client": ("127.0.0.1", 50000),
+            "server": ("127.0.0.1", 80),
+            "app": app,
+        }
+    )
+
+
+def test_non_ascii_session_cookie_is_401_not_500(platform):  # noqa: ANN001
+    """Same-length non-ASCII cookies must not reach hmac.compare_digest as str."""
+    app = create_app(platform)
+    _admin, token = _session(app)
+    assert token.isascii()
+
+    accepted = _cookie_request(app, f"{SYSTEM_ADMIN_COOKIE}={token}".encode("ascii"))
+    assert authenticated_system_principal(accepted).tenant_id == LOCAL_ADMIN_TENANT
+
+    quoted = f'{SYSTEM_ADMIN_COOKIE}="{"\\351" * len(token)}"'.encode("ascii")
+    raw = f"{SYSTEM_ADMIN_COOKIE}=".encode("ascii") + (b"\xe9" * len(token))
+    for cookie in (quoted, raw):
+        request = _cookie_request(app, cookie)
+        presented = request.cookies.get(SYSTEM_ADMIN_COOKIE)
+        assert isinstance(presented, str)
+        assert len(presented) == len(token)
+        assert presented.isascii() is False
+        with pytest.raises(HTTPException) as caught:
+            authenticated_system_principal(request)
+        assert caught.value.status_code == 401
+        assert caught.value.detail == "需要經驗證的管理員身分"
+
+    client = TestClient(
+        app,
+        base_url="http://127.0.0.1",
+        client=("127.0.0.1", 50000),
+        raise_server_exceptions=False,
+    )
+    headers = {**HEADERS, "Cookie": quoted.decode("ascii")}
+    governance = client.get("/api/pages/system/governance", headers=headers)
+    assert governance.status_code == 401
+    assert governance.json()["detail"] == "需要經驗證的管理員身分"
+    assert token not in governance.text
+    assert "Traceback" not in governance.text
+    control = client.post(
+        "/api/pages/system/nodes/5080-1/control",
+        headers=headers,
+        json={"action": "disable", "reason": "non-ascii", "confirm": True, "idempotencyKey": "non-ascii-cookie"},
+    )
+    assert control.status_code == 401
+    assert control.json()["detail"] == "需要經驗證的管理員身分"
+    assert token not in control.text
+    assert "Traceback" not in control.text
+    again = client.post(
+        "/api/pages/system/nodes/5080-1/control",
+        headers=headers,
+        json={"action": "disable", "reason": "non-ascii", "confirm": True, "idempotencyKey": "non-ascii-cookie"},
+    )
+    assert again.status_code == 401
+    assert platform.compute.get("5080-1").status == "online"
