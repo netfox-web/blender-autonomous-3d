@@ -146,8 +146,9 @@ def test_scene_studio_xss_payload_renders_as_text(
     page.set_viewport_size({"width": width, "height": 900})
     _install_offline_scene(page)
     page.goto(admin_server["base_url"] + "/admin/recipes/scenes", wait_until="domcontentloaded")
-    page.locator('.wf-tab-btn[data-tab="tab-scene"]').click()
+    # The tab handler is bound during initialization after the overview arrives.
     page.wait_for_selector("#scene-tabs .scene-card", state="attached", timeout=30_000)
+    page.locator('.wf-tab-btn[data-tab="tab-scene"]').click()
     scene_card = page.locator("#scene-tabs .scene-card").filter(has_text=XSS_PROBE).first
     scene_card.wait_for(timeout=30_000)
     scene_card.click()

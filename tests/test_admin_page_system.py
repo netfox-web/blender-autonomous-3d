@@ -64,7 +64,7 @@ def test_system_page_and_apis(platform):  # noqa: ANN001, ANN201
     assert "/api/pages/system/governance" in paths
     assert "/api/pages/system/nodes/{target_key}/control" in paths
     assert isinstance(index["unclaimed"], list)
-    js = client.get("/admin/pages/assets/system.js").text
+    js = client.get("/admin/pages/assets/system.js").text.replace("\r\n", "\n")
     for banned in ("innerHTML", "insertAdjacentHTML", "outerHTML", "document.write"):
         assert banned not in js
     assert "dialog.returnValue = '';\n    dialog.showModal();" in js
