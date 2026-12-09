@@ -42,6 +42,8 @@ class Cancel(BaseModel):
 
 def print_router(provider):
     r=APIRouter();services={};lock=RLock()
+    from fox3d.print_preflight_api import preflight_router
+    r.include_router(preflight_router(provider))
     from fox3d.printfox_api import printfox_router
     r.include_router(printfox_router(provider))
     def root():return provider().root
