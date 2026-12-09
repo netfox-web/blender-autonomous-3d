@@ -45,6 +45,7 @@
   var rdPendingGenerate = null;
   var rdPendingApprove = null;
   var rdSoftLimitWarnActive = false;
+  var quoteDetailReqSeq = 0;
 
   var state = {
     productTypeCodes: [],
@@ -466,6 +467,8 @@
 
   function loadQuoteDetail(quoteId) {
     if (!quoteId) return;
+    var reqSeq = ++quoteDetailReqSeq;
+    var tenantAtReq = currentTenant();
     $('qd-empty').hidden = false;
     $('qd-empty').className = 'fc-state';
     $('qd-empty').textContent = '正在讀取報價單 ' + quoteId + ' 明細…';
@@ -473,6 +476,7 @@
     $('qd-approve-confirm').hidden = true;
 
     apiFetch('/api/factory/quotes/' + encodeURIComponent(quoteId)).then(function (res) {
+      if (reqSeq !== quoteDetailReqSeq || tenantAtReq !== currentTenant()) return;
       if (!res.ok) {
         $('qd-empty').hidden = false;
         $('qd-empty').className = 'fc-state error';

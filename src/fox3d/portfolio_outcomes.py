@@ -484,6 +484,37 @@ def _compatible_market_rows(candidate: dict[str, Any], outcomes: list[dict[str, 
     return [usable[0]]
 
 
+_INELIGIBLE_RANK_STATES = frozenset({"REJECTED_DFM", "NEEDS_INPUT", "SUPERSEDED"})
+
+
+def _rank_fields(value: Any) -> dict[str, Any] | None:
+    """Object fields for the ranking gate. Missing is empty; any other shape is unreadable."""
+    if not value:
+        return {}
+    if isinstance(value, dict):
+        return cast(dict[str, Any], value)
+    return None
+
+
+def _engineering_eligible(rec: dict[str, Any]) -> bool:
+    """Admit a row the same way PortfolioFactory.rank admits a competitive score.
+
+    Rejected, needs-input, and superseded designs stay out, as do rows that are
+    not engineering-valid, not conservation-valid, or marked with a stale cost.
+    """
+    dfm = _rank_fields(rec.get("dfm"))
+    commercial = _rank_fields(rec.get("commercial"))
+    if dfm is None or commercial is None:
+        return False
+    if rec.get("state") in _INELIGIBLE_RANK_STATES:
+        return False
+    if not dfm.get("engineeringOk") or not dfm.get("conservationOk"):
+        return False
+    if commercial.get("stale"):
+        return False
+    return True
+
+
 def map_candidate(rec: dict[str, Any]) -> dict[str, Any]:
     metrics = _metrics(rec)
     product_id = rec.get("productId") if rec.get("productId") is not None else rec.get("skuId")
@@ -734,6 +765,8 @@ class PortfolioOutcomeBook:
             if not isinstance(rec, dict) or rec.get("tenantId") != tenant_id:
                 continue
             if portfolio_id and rec.get("portfolioId") != portfolio_id:
+                continue
+            if not _engineering_eligible(rec):
                 continue
             candidates.append(map_candidate(rec))
         with self._lock(tenant_id):

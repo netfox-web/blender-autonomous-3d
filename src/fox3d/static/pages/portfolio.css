@@ -30,6 +30,9 @@ body { margin: 0; background: var(--po-bg); color: var(--po-fg); font: 14px/1.5 
 .po-btn-primary { background: var(--po-accent); color: #fff; border-color: var(--po-accent); }
 .po-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
 .po-muted { color: var(--po-mute); font-size: 13px; }
+.po-pager { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-top: 8px; }
+.po-pager[hidden] { display: none; }
+.po-pager p { margin: 0; }
 .po-warn { color: var(--po-warn); font-size: 13px; }
 .po-cards { display: grid; gap: 8px; grid-template-columns: repeat(auto-fill, minmax(220px, 1fr)); }
 .po-card { border: 1px solid var(--po-line); border-radius: 6px; padding: 8px; cursor: pointer; background: #fff; }
