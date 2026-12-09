@@ -8,6 +8,8 @@ from typing import Any
 import pytest
 from playwright.sync_api import Page, Route, expect
 
+from tests.browser.conftest import flush_macrotasks
+
 pytestmark = pytest.mark.browser
 
 
@@ -1075,3 +1077,38 @@ def test_product_rd_long_text_over_2000_chars_warns_without_blocking_and_matches
 
     assert [e for e in getattr(page, "_fox3d_console_errors", []) if "422" not in e] == []
     assert page.evaluate("window.__fox3dXss || 0") == 0
+
+
+def test_stale_factory_refresh_does_not_request_old_tenant_quote(
+    admin_page: Page, admin_server: dict[str, Any]
+) -> None:
+    page = admin_page
+    page.add_init_script("""(() => {
+      const originalFetch = window.fetch;
+      window.oldQuoteRequests = [];
+      window.oldQuoteListStarted = false;
+      window.releaseOldQuoteList = null;
+      window.fetch = function (url, options) {
+        const path = String(url);
+        if (path.includes('/api/factory/quotes/')) window.oldQuoteRequests.push(path);
+        if (path === '/api/factory/quotes?limit=100' &&
+            options.headers['X-Tenant-Id'] === 'sonaqueen-home') {
+          window.oldQuoteListStarted = true;
+          return new Promise(resolve => {
+            window.releaseOldQuoteList = () => resolve(new Response(
+              JSON.stringify({items: [{quoteId: 'old-tenant-quote'}]}),
+              {status: 200, headers: {'Content-Type': 'application/json'}}
+            ));
+          });
+        }
+        return originalFetch.apply(this, arguments);
+      };
+    })();""")
+    page.goto(admin_server["base_url"] + "/admin/factory#rd", wait_until="domcontentloaded")
+    page.wait_for_function("() => window.oldQuoteListStarted === true")
+    _switch_tenant(page, "fresh-tenant")
+    expect(page.locator("#rd-history-empty")).to_contain_text("尚無歷史研發方案")
+    page.evaluate("() => window.releaseOldQuoteList()")
+    flush_macrotasks(page)
+    assert page.evaluate("() => window.oldQuoteRequests") == []
+    assert getattr(page, "_fox3d_console_errors", []) == []

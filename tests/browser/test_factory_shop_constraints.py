@@ -5,8 +5,11 @@ from __future__ import annotations
 import json
 from typing import Any
 
+import httpx
 import pytest
 from playwright.sync_api import Page, Route, expect
+
+from tests.browser.conftest import TENANT
 
 pytestmark = pytest.mark.browser
 
@@ -211,15 +214,88 @@ def test_shop_packet_holes_are_visible_and_safe(admin_page: Page, admin_server: 
     page = admin_page
     def packet(route: Route) -> None:
         route.fulfill(status=200, json={'holeCount': 201, 'holeTotal': 201, 'truncated': True,
-            'holes': [{'partId': XSS_MARK, 'face': 'left', 'x': 37, 'y': 40, 'diameter': 5, 'depth': 10, 'purpose': 'shelf_pin'}],
+            'holes': [{'cabinetId': 'cab-owned', 'productId': 'prod-owned', 'partId': XSS_MARK, 'face': 'left', 'x': 37, 'y': 40, 'diameter': 5, 'depth': 10, 'purpose': 'shelf_pin'}],
             'edgeBanding': [], 'compatibilityIssues': []})
     page.route('**/api/pages/factory/runs/**', packet)
     page.goto(admin_server['base_url'] + '/admin/factory#shop-packet', wait_until='domcontentloaded')
     page.locator('#sh-run-id').fill('example')
     page.locator('#sh-prepare-btn').click()
     page.locator('#sh-confirm-yes').click()
+    expect(page.locator('#sh-holes-wrap thead')).to_contain_text('櫃體')
+    expect(page.locator('#sh-holes-tbody')).to_contain_text('cab-owned')
     expect(page.locator('#sh-holes-tbody')).to_contain_text(XSS_MARK)
     expect(page.locator('#sh-holes-tbody')).to_contain_text('37')
     expect(page.locator('#sh-holes-tbody')).to_contain_text('shelf_pin')
     expect(page.locator('#sh-holes-note')).to_contain_text('顯示前 1 筆，總數 201')
     assert page.locator('#sh-holes-tbody img').count() == 0
+
+
+def _wait_state_reads(page: Page, tenant: str, count: int) -> Any:
+    """Wait until the page has read this tenant's factory state `count` times."""
+    seen = {"n": 0}
+
+    def matched(response: Any) -> bool:
+        if response.request.method != "GET" or "/api/pages/factory/state" not in response.url or not response.ok:
+            return False
+        if response.request.headers.get("x-tenant-id") != tenant:
+            return False
+        seen["n"] += 1
+        return seen["n"] >= count
+
+    return page.expect_response(matched, timeout=20_000)
+
+
+def test_shop_run_list_follows_tenant_and_run_refresh(admin_page: Page, admin_server: dict[str, Any]) -> None:
+    page = admin_page
+    seeded = next(iter(admin_server["platform"].factory.runs))
+    page.goto(admin_server["base_url"] + "/admin/factory#shop-packet", wait_until="domcontentloaded")
+    page.wait_for_selector("#sh-runs-tbody tr", timeout=20_000)
+    expect(page.locator("#sh-runs-tbody")).to_contain_text(seeded)
+
+    page.locator("#sh-runs-tbody button").first.click()
+    page.locator("#sh-prepare-btn").click()
+    page.locator("#sh-confirm-yes").click()
+    expect(page.locator("#sh-holes-wrap")).to_be_visible(timeout=20_000)
+    expect(page.locator("#sh-run-id")).to_have_value(seeded)
+
+    other = "tenant-shop-empty"
+    page.locator("#fc-tenant").fill(other)
+    expect(page.locator("#sh-runs-tbody")).not_to_contain_text(seeded)
+    expect(page.locator("#sh-runs-empty")).to_contain_text("清單載入中")
+    expect(page.locator("#sh-holes-wrap")).to_be_hidden()
+    expect(page.locator("#sh-run-id")).to_have_value("")
+    with _wait_state_reads(page, other, 2):
+        page.locator("#fc-tenant").dispatch_event("change")
+    _flush(page)
+    expect(page.locator("#sh-runs-tbody")).not_to_contain_text(seeded)
+    expect(page.locator("#sh-runs-wrap")).to_be_hidden()
+    expect(page.locator("#sh-runs-empty")).to_contain_text("尚無排櫃紀錄")
+    expect(page.locator("#sh-holes-wrap")).to_be_hidden()
+    expect(page.locator("#sh-summary")).to_be_hidden()
+    expect(page.locator("#sh-run-id")).to_have_value("")
+
+    with _wait_state_reads(page, TENANT, 2):
+        page.locator("#fc-tenant").fill(TENANT)
+        page.locator("#fc-tenant").dispatch_event("change")
+    _flush(page)
+    expect(page.locator("#sh-runs-tbody")).to_contain_text(seeded)
+
+    created = httpx.post(
+        admin_server["base_url"] + "/api/factory/run",
+        headers={"X-Tenant-Id": TENANT},
+        json={
+            "space": {"width": 3600, "depth": 3000, "height": 2600},
+            "wallName": "N",
+            "productTypes": ["STORAGE_CABINET"],
+            "render": False,
+        },
+        timeout=60.0,
+    )
+    assert created.status_code == 200
+    new_id = created.json()["runId"]
+    assert new_id != seeded
+    with _wait_state_reads(page, TENANT, 2):
+        page.locator("#fc-reload").click()
+    _flush(page)
+    expect(page.locator("#sh-runs-tbody")).to_contain_text(new_id)
+    expect(page.locator("#sh-runs-tbody")).to_contain_text(seeded)
