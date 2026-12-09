@@ -7,6 +7,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from PIL import Image
+from pypdf import PdfWriter
 
 from fox3d import print_assets
 from fox3d.print_api import print_router
@@ -59,7 +60,7 @@ def test_keepout_blocks_real_policy(setup, monkeypatch):
         def connection(self): return sqlite3.connect(':memory:')
         def _read(self, con, tenant, sku): return {'payload': '{}'}
     monkeypatch.setattr(api, 'RecipeWorkbench', Store)
-    monkeypatch.setattr(api, 'build_recipe_spec', lambda *a, **kw: {'previewHash': 'x'})
+    monkeypatch.setattr(api, 'build_recipe_spec', lambda *a, **kw: {'previewHash': 'x', 'components': []})
     monkeypatch.setattr(api, 'derive_printable_surfaces', lambda *a, **kw: [{'objectName': '門', 'widthMm': 100, 'heightMm': 100, 'keepOuts': [{'kind': 'HANDLE', 'xMm': 20, 'yMm': 20, 'widthMm': 10, 'heightMm': 10}]}])
     result = client.post('/api/print-workspace/preflight/checks', json={**body, 'sku': 'fixture'}).json()
     assert result['surfaceSource'] == 'RECIPE'
@@ -78,10 +79,52 @@ def test_real_recipe_tenant_isolation_and_geometry(setup):
     assert response.status_code == 200, response.text
     assert response.json()['surfaceSource'] == 'RECIPE'
     assert response.json()['surface']['tenantId'] == 'tenant-a'
+    assert response.json()['surface']['widthMm'] == pytest.approx(381)
+    assert response.json()['surface']['heightMm'] == pytest.approx(276.25)
+    assert response.json()['placement']['widthMm'] == pytest.approx(276.25)
+    assert response.json()['placement']['heightMm'] == pytest.approx(276.25)
     image = io.BytesIO()
     Image.new('RGB', (1200, 1200), 'red').save(image, format='PNG')
     print_assets.import_asset(root, 'tenant-b', image.getvalue(), 'image.png')
     assert client.post(url, headers={'X-Tenant-Id': 'tenant-b'}, json={**body, 'sku': 'LI-D40'}).status_code == 404
+
+
+def test_doorless_recipe_uses_physical_top_axes(setup):
+    root, client, body = setup
+    from fox3d.recipe_3d import build_recipe_spec
+    from fox3d.recipe_workbench import RecipeWorkbench, SaveDraft
+    store = RecipeWorkbench(root)
+    draft = store.get('tenant-a', 'MY-012')['draft']
+    draft['values']['depthMm']['value'] = 800
+    store.save('tenant-a', SaveDraft.model_validate({'expectedRevision': 0, 'draft': draft}))
+    top = next(p for p in build_recipe_spec(draft)['components'] if p['role'] == 'top')
+    response = client.post('/api/print-workspace/preflight/checks', json={**body, 'sku': 'MY-012'})
+    assert response.status_code == 200, response.text
+    surface = response.json()['surface']
+    assert surface['widthMm'] == pytest.approx(top['size'][0] * 1000)
+    assert surface['heightMm'] == pytest.approx(top['size'][1] * 1000)
+
+
+@pytest.mark.parametrize('rotation', [0, 90, 180, 270])
+@pytest.mark.parametrize('fit', ['CONTAIN', 'COVER'])
+def test_pdf_page_rotation_affects_placement(tmp_path, rotation, fit):
+    writer = PdfWriter()
+    page = writer.add_blank_page(width=100, height=200)
+    page.rotate(rotation)
+    raw = io.BytesIO()
+    writer.write(raw)
+    asset = print_assets.import_asset(tmp_path, 'tenant-a', raw.getvalue(), 'art.pdf')
+    app = FastAPI()
+    app.include_router(print_router(lambda: SimpleNamespace(root=tmp_path)))
+    client = TestClient(app, headers={'X-Tenant-Id': 'tenant-a'})
+    body = {'idempotencyKey': 'pdf', 'assetId': asset['id'], 'widthMm': 100, 'heightMm': 100, 'fit': fit}
+    response = client.post('/api/print-workspace/preflight/checks', json=body)
+    assert response.status_code == 200, response.text
+    placement = response.json()['placement']
+    long_side = 100 if fit == 'CONTAIN' else 200
+    short_side = 50 if fit == 'CONTAIN' else 100
+    expected = (long_side, short_side) if rotation in (90, 270) else (short_side, long_side)
+    assert (placement['widthMm'], placement['heightMm']) == pytest.approx(expected)
 
 
 def _client_with_image(tmp_path, image_format: str):

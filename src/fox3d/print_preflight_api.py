@@ -84,6 +84,13 @@ def preflight_router(provider):
                     draft = json.loads(recipe['payload'])
                     spec = build_recipe_spec(draft, tenant_id=x_tenant_id)
                     spec['engineeringHash'] = spec['previewHash']
+                    # Recipe sizes are XYZ metres; cut-list length/width are sorted.
+                    # Surface derivation expects door X/Z and top X/Y in millimetres.
+                    for part in spec['components']:
+                        if part['role'] == 'door':
+                            part['width'], part['length'] = part['size'][0] * 1000, part['size'][2] * 1000
+                        elif part['role'] == 'top':
+                            part['length'], part['width'] = part['size'][0] * 1000, part['size'][1] * 1000
                     surfaces = derive_printable_surfaces(spec, tenant_id=x_tenant_id)
                     surface = next((s for s in surfaces if '門' in s['objectName']), surfaces[0])
                     source = 'RECIPE'
@@ -91,6 +98,8 @@ def preflight_router(provider):
                 pw, ph = page.get('widthPx'), page.get('heightPx')
                 # PDF dimensions establish aspect ratio only, never a fabricated raster DPI.
                 aw, ah = (pw, ph) if pw and ph else (page.get('widthMm'), page.get('heightMm'))
+                if meta['info']['type'] == 'PDF' and page.get('rotation') in (90, 270):
+                    aw, ah = ah, aw
                 placed = _fit_rect(box_w=surface['widthMm'], box_h=surface['heightMm'],
                                    art_w_px=aw, art_h_px=ah, fit=body.fit, anchor='CENTER')
                 dpi = effective_dpi(pw, placed['widthMm'], ph, placed['heightMm'])
