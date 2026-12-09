@@ -5,6 +5,7 @@ from __future__ import annotations
 import csv
 import io
 import json
+import math
 from typing import Any
 
 from fox3d.ids import new_id, stable_hash
@@ -83,24 +84,61 @@ def experiment_lineage(*, product_version: Any, release_id: str | None, recipe_i
     return rec
 
 
+def finite_margin(value: Any) -> float | None:
+    """Parse a finite margin. Booleans and non-numeric values return None."""
+    if isinstance(value, bool) or value is None:
+        return None
+    number: float
+    if isinstance(value, int | float):
+        number = float(value)
+    elif isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            number = float(text)
+        except ValueError:
+            return None
+    else:
+        return None
+    if not math.isfinite(number):
+        return None
+    return number
+
+
+def rank_margin(value: Any) -> float | None:
+    """Margin for scoring. A missing value is 0; an unusable value is None."""
+    if value is None:
+        return 0.0
+    return finite_margin(value)
+
+
 def evidence_weighted_rank(candidates: list[dict[str, Any]], outcomes: list[dict[str, Any]] | None = None) -> dict[str, Any]:
-    by_sku = {str(o.get("skuId")): o for o in (outcomes or []) if o.get("realMarketData")}
+    by_sku: dict[str, float] = {}
+    for outcome in outcomes or []:
+        if not isinstance(outcome, dict) or not outcome.get("realMarketData"):
+            continue
+        margin = rank_margin(outcome.get("margin"))
+        if margin is None:
+            continue
+        by_sku[str(outcome.get("skuId"))] = margin
     ranked = []
+    market_used = False
     for c in candidates:
         sku = str(c.get("productId") or c.get("skuId") or "")
-        market = by_sku.get(sku)
         engineering = float(c.get("materialUtilization") or 0) - float(c.get("trueScrap") or 0)
         row = dict(c)
-        if market:
-            row["rankScore"] = 0.5 * engineering + 0.5 * float(market.get("margin") or 0)
+        if sku in by_sku:
+            row["rankScore"] = 0.5 * engineering + 0.5 * by_sku[sku]
             row["rankSource"] = "ENGINEERING+MARKET"
+            market_used = True
         else:
             row["rankScore"] = engineering
             row["rankSource"] = "ENGINEERING_MATERIAL_ONLY"
             row["market"] = "MARKET_UNVERIFIED"
         ranked.append(row)
     ranked.sort(key=lambda r: (-(r.get("rankScore") or 0), str(r.get("kind") or "")))
-    return {"ranked": ranked, "marketUsed": bool(by_sku)}
+    return {"ranked": ranked, "marketUsed": market_used}
 
 
 def inventory_rd_v2(candidates: list[dict[str, Any]], *, safety: dict[str, dict[str, Any]] | None = None) -> list[dict[str, Any]]:
