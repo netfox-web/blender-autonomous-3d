@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import copy
 import json
 from pathlib import Path
 from typing import Any
@@ -180,12 +181,109 @@ def test_shop_packet_truncates_long_hole_list(client: TestClient, platform) -> N
     assert [_hole_sig(hole) for hole in body["holes"]] == [
         _hole_sig(hole.model_dump(mode="json")) for hole in expected.holes[:200]
     ]
+    assert all(hole["cabinetId"] == cabinet["cabinetId"] and hole["productId"] == spec.productId for hole in body["holes"])
     assert body["panelCount"] == len(expected_panels.panels)
     assert body["boardCount"] == sum(panel.quantity for panel in expected_panels.panels)
     assert body["edgeBandingLengthMm"] == _edge_total(lines)
     assert body["liveMachineControl"] is False
     assert body["approvalState"] == "CANDIDATE"
     assert "LIVE_CNC" not in res.text
+    assert platform.factory.runs[run_id]["quote"]["quoteHash"] == quote_hash
+    assert _counts(platform) == (q0, r0, s0)
+    assert _state_path(platform).read_bytes() == disk
+
+
+def test_shop_packet_holes_keep_cabinet_owner(client: TestClient, platform) -> None:  # noqa: ANN001
+    created = _run_factory(client)
+    run_id = created["runId"]
+    stored = platform.factory.runs[run_id]
+    base = stored["assembly"]["cabinets"][0]
+    quote_hash = stored["quote"]["quoteHash"]
+
+    def cabinet(cabinet_id: str, product_id: str, height: float, depth: float) -> dict[str, Any]:
+        spec = copy.deepcopy(base["spec"])
+        spec["productId"] = product_id
+        spec["height"] = height
+        spec["depth"] = depth
+        row = copy.deepcopy(base)
+        row["cabinetId"] = cabinet_id
+        row["spec"] = spec
+        return row
+
+    def line(cabinet_id: str, part_id: str, role: str, length: float, width: float) -> dict[str, Any]:
+        return {
+            "partId": part_id,
+            "partName": part_id.upper(),
+            "partType": role,
+            "role": role,
+            "length": length,
+            "width": width,
+            "thickness": 18,
+            "quantity": 1,
+            "hardware": False,
+            "cabinetId": cabinet_id,
+        }
+
+    tall = cabinet("cab-tall", "prod-tall", 2100, 500)
+    short = cabinet("cab-short", "prod-short", 900, 320)
+    lines = [
+        line("cab-tall", "l_side", "left", 2100, 500),
+        line("cab-tall", "door_1", "door", 2000, 360),
+        line("cab-short", "l_side", "left", 900, 320),
+        line("cab-short", "door_1", "door", 800, 200),
+    ]
+    stored["assembly"]["cabinets"] = [tall, short]
+    stored["assembly"]["cabinetCount"] = 2
+    stored["bom"] = {**stored["bom"], "lines": lines}
+    stored["createdAt"] = "2999-01-03T00:00:00+00:00"
+    platform.factory.persist()
+    disk = _state_path(platform).read_bytes()
+    q0, r0, s0 = _counts(platform)
+
+    first = client.get(f"/api/pages/factory/runs/{run_id}/shop-packet", headers=HEADERS_A)
+    second = client.get(f"/api/pages/factory/runs/{run_id}/shop-packet", headers=HEADERS_A)
+    denied = client.get(f"/api/pages/factory/runs/{run_id}/shop-packet", headers=HEADERS_B)
+    assert first.status_code == 200
+    assert second.status_code == 200
+    assert denied.status_code == 404
+    body = first.json()
+
+    def owned(holes: list[dict[str, Any]]) -> list[tuple[Any, ...]]:
+        return [(hole["cabinetId"], hole["productId"], hole["partId"], hole["purpose"], hole["y"]) for hole in holes]
+
+    assert owned(body["holes"]) == owned(second.json()["holes"])
+    assert body["truncated"] is False
+    assert body["holeTotal"] == body["holeCount"] == len(body["holes"])
+    by_cab: dict[str, list[dict[str, Any]]] = {}
+    for hole in body["holes"]:
+        assert hole["cabinetId"] in {"cab-tall", "cab-short"}
+        expected_product = "prod-tall" if hole["cabinetId"] == "cab-tall" else "prod-short"
+        assert hole["productId"] == expected_product
+        by_cab.setdefault(hole["cabinetId"], []).append(hole)
+    assert set(by_cab) == {"cab-tall", "cab-short"}
+
+    for row, owner_lines in (
+        (tall, [item for item in lines if item["cabinetId"] == "cab-tall"]),
+        (short, [item for item in lines if item["cabinetId"] == "cab-short"]),
+    ):
+        spec = CabinetSpec.model_validate(row["spec"])
+        expected = build_drilling_manifest(spec, {"productId": spec.productId, "lines": owner_lines})
+        got = by_cab[row["cabinetId"]]
+        assert [(hole["partId"], hole["purpose"], hole["y"]) for hole in got] == [
+            (hole.partId, hole.purpose, hole.y) for hole in expected.holes
+        ]
+        assert all(hole["cabinetId"] == row["cabinetId"] and hole["productId"] == spec.productId for hole in got)
+
+    tall_pins = [hole for hole in by_cab["cab-tall"] if hole["partId"] == "l_side" and hole["purpose"] == "shelf_pin"]
+    short_pins = [hole for hole in by_cab["cab-short"] if hole["partId"] == "l_side" and hole["purpose"] == "shelf_pin"]
+    assert tall_pins and short_pins
+    assert len(tall_pins) != len(short_pins)
+    assert {hole["y"] for hole in by_cab["cab-tall"] if hole["partId"] == "door_1"} != {
+        hole["y"] for hole in by_cab["cab-short"] if hole["partId"] == "door_1"
+    }
+    assert body["liveMachineControl"] is False
+    assert body["machineReady"] is False
+    assert "LIVE_CNC" not in first.text
     assert platform.factory.runs[run_id]["quote"]["quoteHash"] == quote_hash
     assert _counts(platform) == (q0, r0, s0)
     assert _state_path(platform).read_bytes() == disk

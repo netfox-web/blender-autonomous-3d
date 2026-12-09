@@ -47,8 +47,10 @@ _SPACE_FLAT_KEYS = (
     "beams",
     "sockets",
 )
-_POSITIVE_NUMBER_KEYS = frozenset({"width", "height", "depth", "length", "thickness", "depthMm", "keepOutExtraMm"})
-_NON_NEGATIVE_NUMBER_KEYS = frozenset({"sill", "startMm", "endMm", "z0", "z1", "x", "y", "gap", "minClearance"})
+_POSITIVE_NUMBER_KEYS = frozenset({"width", "height", "depth", "length", "thickness", "depthMm"})
+_NON_NEGATIVE_NUMBER_KEYS = frozenset(
+    {"sill", "startMm", "endMm", "z0", "z1", "x", "y", "gap", "minClearance", "keepOutExtraMm"}
+)
 _NON_FINITE_TOKENS = frozenset({"nan", "inf", "infinity", "+inf", "-inf", "+infinity", "-infinity"})
 
 FEATURES: dict[str, str] = {
@@ -313,7 +315,13 @@ def _shop_packet(run: dict[str, Any]) -> dict[str, Any]:
         assigned = registry.assign(spec)
         compat = registry.compatibility(spec)
         cabinet_id = str(cabinet.get("cabinetId") or spec.productId)
-        hole_dumps = [hole.model_dump(mode="json") for hole in drilling.holes]
+        product_id = str(spec.productId)
+        hole_dumps: list[dict[str, Any]] = []
+        for hole in drilling.holes:
+            dumped = hole.model_dump(mode="json")
+            dumped["cabinetId"] = cabinet_id
+            dumped["productId"] = product_id
+            hole_dumps.append(dumped)
         holes.extend(hole_dumps)
         panels = cutting.panels
         panel_count += len(panels)

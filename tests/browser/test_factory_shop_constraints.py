@@ -214,13 +214,15 @@ def test_shop_packet_holes_are_visible_and_safe(admin_page: Page, admin_server: 
     page = admin_page
     def packet(route: Route) -> None:
         route.fulfill(status=200, json={'holeCount': 201, 'holeTotal': 201, 'truncated': True,
-            'holes': [{'partId': XSS_MARK, 'face': 'left', 'x': 37, 'y': 40, 'diameter': 5, 'depth': 10, 'purpose': 'shelf_pin'}],
+            'holes': [{'cabinetId': 'cab-owned', 'productId': 'prod-owned', 'partId': XSS_MARK, 'face': 'left', 'x': 37, 'y': 40, 'diameter': 5, 'depth': 10, 'purpose': 'shelf_pin'}],
             'edgeBanding': [], 'compatibilityIssues': []})
     page.route('**/api/pages/factory/runs/**', packet)
     page.goto(admin_server['base_url'] + '/admin/factory#shop-packet', wait_until='domcontentloaded')
     page.locator('#sh-run-id').fill('example')
     page.locator('#sh-prepare-btn').click()
     page.locator('#sh-confirm-yes').click()
+    expect(page.locator('#sh-holes-wrap thead')).to_contain_text('櫃體')
+    expect(page.locator('#sh-holes-tbody')).to_contain_text('cab-owned')
     expect(page.locator('#sh-holes-tbody')).to_contain_text(XSS_MARK)
     expect(page.locator('#sh-holes-tbody')).to_contain_text('37')
     expect(page.locator('#sh-holes-tbody')).to_contain_text('shelf_pin')
