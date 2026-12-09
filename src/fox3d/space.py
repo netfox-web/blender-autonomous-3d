@@ -167,8 +167,8 @@ class SpacePipeline:
                         wallId=wall_id,
                         startMm=start,
                         endMm=start + float(beam.get("width") or 400),
-                        z0=float(beam.get("z0") or twin.height - 300),
-                        z1=twin.height,
+                        z0=float(beam["z0"] if beam.get("z0") is not None else twin.height - 300),
+                        z1=float(beam["z1"] if beam.get("z1") is not None else twin.height),
                         depthMm=float(beam.get("depth") or 200),
                         reason="beam",
                     )
@@ -182,8 +182,8 @@ class SpacePipeline:
                     wallId=wall_id,
                     startMm=start,
                     endMm=start + float(sock.get("width") or 80),
-                    z0=float(sock.get("z0") or 300),
-                    z1=float(sock.get("z1") or 400),
+                    z0=float(sock["z0"] if sock.get("z0") is not None else 300),
+                    z1=float(sock["z1"] if sock.get("z1") is not None else 400),
                     depthMm=40,
                     reason="outlet",
                 )
@@ -223,7 +223,7 @@ class SpaceConstraintEngine:
         violations: list[dict[str, Any]] = []
         walls = {w.wallId: w for w in space.walls}
         walls_by_name = {w.name: w for w in space.walls}
-        blocking = [k for k in space.keepOuts if k.kind in {"door", "window", "column", "reserved"}]
+        blocking = [k for k in space.keepOuts if k.kind in {"door", "window", "column", "reserved", "beam", "outlet"}]
         for p in placements:
             wall = walls.get(p.get("wallId") or "") or walls_by_name.get(p.get("wallId") or "")
             if wall is None:

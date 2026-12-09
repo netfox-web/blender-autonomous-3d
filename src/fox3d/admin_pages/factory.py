@@ -114,6 +114,11 @@ def _validate_geometry_object(obj: Any, *, path: str) -> None:
             for index, item in enumerate(raw):
                 _reject_number(item, path=f"{child}[{index}]", positive=False)
 
+    for lower, upper in (("startMm", "endMm"), ("z0", "z1")):
+        if obj.get(lower) is not None and obj.get(upper) is not None:
+            if float(obj[lower]) >= float(obj[upper]):
+                raise HTTPException(422, f"無效區間: {path}.{lower}/{upper}")
+
 
 def _validate_geometry_list(items: Any, *, path: str) -> None:
     if not isinstance(items, list):
@@ -140,6 +145,17 @@ def _validate_request_geometry(payload: dict[str, Any], space_body: dict[str, An
                 continue
             path = f"{prefix}.{key}" if prefix else key
             _validate_geometry_list(source.get(key), path=path)
+            if key in {"beams", "obstacles", "outlets", "sockets", "keepOuts"}:
+                for item in source[key]:
+                    if key == "obstacles" and item.get("kind") != "beam":
+                        continue
+                    beam = key in {"beams", "obstacles"}
+                    default_z1 = (source.get("height") or 2600) if beam else (2600 if key == "keepOuts" else 400)
+                    default_z0 = float(default_z1) - 300 if beam else (0 if key == "keepOuts" else 300)
+                    z0 = item.get("z0") if item.get("z0") is not None else default_z0
+                    z1 = item.get("z1") if item.get("z1") is not None else default_z1
+                    if float(z0) >= float(z1):
+                        raise HTTPException(422, f"無效區間: {path}.z0/z1")
 
 
 def _absorb_beams(space: dict[str, Any]) -> dict[str, Any]:
@@ -352,6 +368,9 @@ def _layout_preview(fac: Any, tid: str, payload: dict[str, Any], *, allow_persis
     space_id = payload.get("spaceId")
     if space_id is not None and not isinstance(space_id, str):
         raise HTTPException(422, "spaceId 必須是字串")
+
+    if space_id is not None and (not space_id.strip() or "space" in payload or any(key in payload for key in _SPACE_FLAT_KEYS)):
+        raise HTTPException(422, "spaceId 不可與空間資料同時使用")
 
     raw_space = payload.get("space")
     space_body: dict[str, Any] | None
@@ -577,12 +596,15 @@ def router(provider: Callable[[], Any]) -> APIRouter:
         for key in _SPACE_FLAT_KEYS:
             if key not in space and key in payload:
                 space[key] = payload[key]
-        if not space:
-            raise HTTPException(422, "空間需要寬度與深度或 spaceId")
-        _require_room_dimensions(space)
-        space = _named_rect_walls(space)
         body = dict(payload)
-        body["space"] = space
+        if payload.get("spaceId") is None:
+            if not space:
+                raise HTTPException(422, "空間需要寬度與深度或 spaceId")
+            _require_room_dimensions(space)
+            space = _named_rect_walls(space)
+            body["space"] = space
+            for key in _SPACE_FLAT_KEYS:
+                body.pop(key, None)
         body["persist"] = False
         result = _layout_preview(provider().factory, tid, body, allow_persist=False)
         return _stamp_dry_run(result)

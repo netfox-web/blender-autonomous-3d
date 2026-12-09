@@ -300,6 +300,8 @@ def test_layout_route_keeps_persist_default_and_reports_door_violations(client: 
         _room(doors=[{"kind": "door", "width": -10, "height": 2100, "sill": 0, "startMm": 0}]),
         _room(windows=[{"kind": "window", "width": 800, "height": "NaN", "sill": 900, "startMm": 0}]),
         _room(beams=[{"width": -5, "startMm": 10, "z0": 2200}]),
+        _room(beams=[{"width": 100, "z0": 2600}]),
+        _room(outlets=[{"width": 100, "z0": 400}]),
         _room(outlets=[{"width": 80, "startMm": 10, "z0": "Infinity", "z1": 400}]),
         _room(keepOuts=[{"kind": "reserved", "wallId": "N", "startMm": -1, "endMm": 100, "z0": 0, "z1": 200}]),
         {**_room(), "wallName": "ZZ"},
@@ -343,3 +345,49 @@ def test_pages_do_not_put_shop_data_in_inner_html() -> None:
         assert "innerHTML" not in script
         assert script.index("dialog.returnValue = ''") < script.index("dialog.showModal()")
         assert "textContent" in script
+
+
+@pytest.mark.parametrize("kind,zone,code", [
+    ("beams", {"width": 3600, "startMm": 0, "z0": 0, "z1": 400}, "BEAM_COLLISION"),
+    ("outlets", {"width": 3600, "startMm": 0, "z0": 0, "z1": 400}, "OUTLET_COLLISION"),
+])
+def test_constraint_beam_outlet_collision_and_vertical_clearance(client: TestClient, kind: str, zone: dict[str, Any], code: str) -> None:
+    response = client.post('/api/pages/factory/constraints', headers=HEADERS_A, json=_room(**{kind: [zone]}))
+    assert response.status_code == 200
+    body = response.json()
+    assert body['legalLayoutCount'] == 0
+    assert any(v['code'] == code for c in body['candidates'] for v in c['violations'])
+    high = {**zone, 'z0': 2500, 'z1': 2600}
+    response = client.post('/api/pages/factory/constraints', headers=HEADERS_A, json=_room(**{kind: [high]}))
+    assert response.status_code == 200
+    assert response.json()['legalLayoutCount'] > 0
+
+
+@pytest.mark.parametrize('zone', [
+    {'startMm': 3000, 'endMm': 0, 'z0': 0, 'z1': 200},
+    {'startMm': 0, 'endMm': 0, 'z0': 0, 'z1': 200},
+    {'startMm': 0, 'endMm': 100, 'z0': 200, 'z1': 200},
+    {'startMm': 0, 'endMm': 100, 'z0': 201, 'z1': 200},
+    {'startMm': 0, 'endMm': 100, 'z1': 0},
+    {'startMm': 0, 'endMm': 100, 'z0': 2600},
+])
+def test_constraint_rejects_empty_or_reversed_intervals(client: TestClient, zone: dict[str, Any]) -> None:
+    response = client.post('/api/pages/factory/constraints', headers=HEADERS_A, json=_room(keepOuts=[{'kind': 'reserved', 'wallId': 'N', **zone}]))
+    assert response.status_code == 422
+
+
+def test_constraint_saved_space_tenant_and_ambiguous_input(client: TestClient, platform) -> None:  # noqa: ANN001
+    space = platform.factory.create_space({'tenantId': TENANT_A, 'width': 3600, 'depth': 3000, 'height': 2600})
+    disk = _state_path(platform).read_bytes()
+    counts = _counts(platform)
+    body = {'spaceId': space.spaceId, 'persist': True}
+    response = client.post('/api/pages/factory/constraints', headers=HEADERS_A, json=body)
+    assert response.status_code == 200
+    assert response.json()['persisted'] is False
+    assert response.json()['legalLayoutCount'] > 0
+    assert client.post('/api/pages/factory/constraints', headers=HEADERS_B, json=body).status_code == 404
+    extras: list[dict[str, Any]] = [{'space': {'doors': [{'width': 3600, 'height': 2400}]}}, {'doors': []}]
+    for extra in extras:
+        assert client.post('/api/pages/factory/constraints', headers=HEADERS_A, json={**body, **extra}).status_code == 422
+    assert _counts(platform) == counts
+    assert _state_path(platform).read_bytes() == disk

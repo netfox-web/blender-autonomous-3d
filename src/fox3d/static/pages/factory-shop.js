@@ -182,6 +182,22 @@
     }
   }
 
+  function renderHoles(data) {
+    var wrap = $('sh-holes-wrap');
+    var tbody = $('sh-holes-tbody');
+    if (!wrap || !tbody) return;
+    tbody.textContent = '';
+    var holes = data.holes || [];
+    wrap.hidden = holes.length === 0;
+    holes.forEach(function (hole) {
+      var tr = el('tr');
+      ['partId', 'face', 'x', 'y', 'diameter', 'depth', 'purpose'].forEach(function (key) {
+        tr.appendChild(el('td', null, hole[key] == null ? '' : hole[key]));
+      });
+      tbody.appendChild(tr);
+    });
+  }
+
   function renderPacket(res) {
     var pre = $('sh-result');
     var data = (res && res.data) || {};
@@ -211,6 +227,7 @@
     renderSummary(data);
     renderIssues(data);
     renderEdges(data);
+    renderHoles(data);
     var tone = machineTone(data);
     var node = $('sh-status');
     if (tone === 'blocked') {
@@ -287,6 +304,8 @@
           $('sh-summary').hidden = true;
           $('sh-issues-wrap').hidden = true;
           $('sh-edges-wrap').hidden = true;
+          $('sh-holes-wrap').hidden = true;
+          $('sh-holes-tbody').textContent = '';
           var note = $('sh-holes-note');
           if (note) {
             note.hidden = true;

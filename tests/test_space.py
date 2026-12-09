@@ -125,7 +125,7 @@ def test_validate_omitted_height_uses_space_height():
     assert _codes(space, {"wallId": "w", "startMm": 1200, "width": 400, "originZ": 0}) == ["WINDOW_COLLISION"]
 
 
-@pytest.mark.parametrize("kind", ["door", "window", "column", "reserved"])
+@pytest.mark.parametrize("kind", ["door", "window", "column", "reserved", "beam", "outlet"])
 def test_validate_blocking_kinds(kind: KeepKind):
     space = _space(_wall("w", 3000), _wall("other", 3000, name="S"), keep_outs=[_zone(kind, "w", 500, 1500, z0=0, z1=2200)])
     hit = _codes(space, {"wallId": "w", "startMm": 800, "width": 400, "originZ": 0, "height": 1800})
@@ -134,9 +134,8 @@ def test_validate_blocking_kinds(kind: KeepKind):
     assert _codes(space, {"wallId": "other", "startMm": 800, "width": 400, "originZ": 0, "height": 1800}) == []
 
 
-@pytest.mark.parametrize("kind", ["skirting", "outlet", "beam"])
-def test_validate_skirting_outlet_and_beam_do_not_block(kind: KeepKind):
-    space = _space(_wall("w", 3000), keep_outs=[_zone(kind, "w", 0, 3000, z0=0, z1=2600)])
+def test_validate_skirting_does_not_block():
+    space = _space(_wall("w", 3000), keep_outs=[_zone("skirting", "w", 0, 3000, z0=0, z1=2600)])
     assert _codes(space, {"wallId": "w", "startMm": 100, "width": 800, "originZ": 0, "height": 1800}) == []
 
 

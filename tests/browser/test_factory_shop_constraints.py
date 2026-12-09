@@ -177,3 +177,49 @@ def test_constraint_dry_run_snapshots_locks_and_rejects_overlap(
     assert "可上機" not in text
     assert page.locator('#ct-candidates-tbody tr[data-placeable="yes"]').count() == 0
     expect(page.locator("#ct-candidates-tbody")).to_contain_text("DOOR_COLLISION")
+
+
+@pytest.mark.parametrize('kind,code', [('beam', 'BEAM_COLLISION'), ('out', 'OUTLET_COLLISION')])
+def test_constraint_ui_blocks_full_wall_beam_and_outlet(admin_page: Page, admin_server: dict[str, Any], kind: str, code: str) -> None:
+    page = admin_page
+    page.goto(admin_server['base_url'] + '/admin/factory#keep-outs', wait_until='domcontentloaded')
+    page.locator(f'#ct-{kind}-w').fill('3600')
+    page.locator(f'#ct-{kind}-x').fill('0')
+    if kind == 'beam':
+        page.locator('#ct-beam-z').fill('100')
+    else:
+        page.locator('#ct-out-z0').fill('0')
+        page.locator('#ct-out-z1').fill('400')
+    page.locator('#ct-prepare-btn').click()
+    page.locator('#ct-confirm-yes').click()
+    expect(page.locator('#ct-status')).to_have_attribute('data-placeable', 'no')
+    expect(page.locator('#ct-candidates-tbody')).to_contain_text(code)
+
+
+def test_constraint_ui_rejects_reversed_interval(admin_page: Page, admin_server: dict[str, Any]) -> None:
+    page = admin_page
+    page.goto(admin_server['base_url'] + '/admin/factory#keep-outs', wait_until='domcontentloaded')
+    page.locator('#ct-ko-start').fill('3000')
+    page.locator('#ct-ko-end').fill('0')
+    page.locator('#ct-prepare-btn').click()
+    page.locator('#ct-confirm-yes').click()
+    expect(page.locator('#ct-status')).to_contain_text('422')
+    assert page.locator('#ct-candidates-tbody tr[data-placeable="yes"]').count() == 0
+
+
+def test_shop_packet_holes_are_visible_and_safe(admin_page: Page, admin_server: dict[str, Any]) -> None:
+    page = admin_page
+    def packet(route: Route) -> None:
+        route.fulfill(status=200, json={'holeCount': 201, 'holeTotal': 201, 'truncated': True,
+            'holes': [{'partId': XSS_MARK, 'face': 'left', 'x': 37, 'y': 40, 'diameter': 5, 'depth': 10, 'purpose': 'shelf_pin'}],
+            'edgeBanding': [], 'compatibilityIssues': []})
+    page.route('**/api/pages/factory/runs/**', packet)
+    page.goto(admin_server['base_url'] + '/admin/factory#shop-packet', wait_until='domcontentloaded')
+    page.locator('#sh-run-id').fill('example')
+    page.locator('#sh-prepare-btn').click()
+    page.locator('#sh-confirm-yes').click()
+    expect(page.locator('#sh-holes-tbody')).to_contain_text(XSS_MARK)
+    expect(page.locator('#sh-holes-tbody')).to_contain_text('37')
+    expect(page.locator('#sh-holes-tbody')).to_contain_text('shelf_pin')
+    expect(page.locator('#sh-holes-note')).to_contain_text('顯示前 1 筆，總數 201')
+    assert page.locator('#sh-holes-tbody img').count() == 0
