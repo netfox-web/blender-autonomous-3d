@@ -18,9 +18,16 @@
   ];
   var ACTION_BUTTONS = ['po-outcome-submit', 'po-eng-rank', 'po-sub-submit', 'po-outcomes-ok', 'po-outcomes-cancel'];
 
+  var OUTCOME_PAGE = 50;
   var epoch = 0;
   var inflight = false;
   var pending = null;
+  var listGeneration = 0;
+  var listBusy = false;
+  var outcomeOffset = 0;
+  var outcomeLimit = OUTCOME_PAGE;
+  var outcomeHasPrev = false;
+  var outcomeHasNext = false;
 
   function $(id) { return document.getElementById(id); }
 
@@ -99,6 +106,73 @@
     setStatus('po-outcome-status', '', false);
     setStatus('po-eng-status', '', false);
     setStatus('po-sub-status', '', false);
+    outcomeOffset = 0;
+    outcomeLimit = OUTCOME_PAGE;
+    outcomeHasPrev = false;
+    outcomeHasNext = false;
+    hidePager();
+  }
+
+  function pageCount(value) {
+    var number = Number(value);
+    if (!isFinite(number) || number < 0) return 0;
+    return Math.floor(number);
+  }
+
+  function hidePager() {
+    var pager = $('po-outcome-pager');
+    if (pager) pager.hidden = true;
+    var label = $('po-outcome-page');
+    if (label) label.textContent = '';
+  }
+
+  function disablePager() {
+    var prev = $('po-outcome-prev');
+    var next = $('po-outcome-next');
+    if (prev) prev.disabled = true;
+    if (next) next.disabled = true;
+  }
+
+  function restorePagerButtons() {
+    var prev = $('po-outcome-prev');
+    var next = $('po-outcome-next');
+    if (prev) prev.disabled = !outcomeHasPrev;
+    if (next) next.disabled = !outcomeHasNext;
+  }
+
+  function noteOutcomeLoaded() {
+    var el = $('po-outcome-status');
+    if (!el) return;
+    var text = el.textContent || '';
+    if (text === '無法載入匯入結果' || text === '網路錯誤，請再試一次') setStatus('po-outcome-status', '', false);
+  }
+
+  function renderPager(data) {
+    var pager = $('po-outcome-pager');
+    var label = $('po-outcome-page');
+    var prev = $('po-outcome-prev');
+    var next = $('po-outcome-next');
+    if (!pager || !label || !prev || !next) return;
+    var total = pageCount(data && data.total);
+    var offset = pageCount(data && data.offset);
+    var limit = pageCount(data && data.limit) || OUTCOME_PAGE;
+    var count = data && Array.isArray(data.items) ? data.items.length : 0;
+    outcomeOffset = offset;
+    outcomeLimit = limit;
+    if (total <= 0 || count <= 0) {
+      outcomeHasPrev = false;
+      outcomeHasNext = false;
+      hidePager();
+      prev.disabled = true;
+      next.disabled = true;
+      return;
+    }
+    pager.hidden = false;
+    label.textContent = '第 ' + (offset + 1) + '–' + (offset + count) + ' 筆，共 ' + total + ' 筆';
+    outcomeHasPrev = offset > 0;
+    outcomeHasNext = offset + count < total;
+    prev.disabled = !outcomeHasPrev;
+    next.disabled = !outcomeHasNext;
   }
 
   function detailText(body) {
@@ -187,26 +261,96 @@
     return true;
   }
 
-  function loadOutcomes(tenantId, token) {
-    return fetch('/api/pages/portfolio/outcomes?limit=50', {
-      headers: { 'X-Tenant-Id': tenantId, Accept: 'application/json' },
-    }).then(function (response) {
-      return response.text().then(function (text) {
-        var body = null;
-        try { body = text ? JSON.parse(text) : null; } catch (err) { body = null; }
-        return { ok: response.ok, body: body };
-      });
-    }).then(function (result) {
-      if (token !== epoch) return;
-      if (!result.ok) {
-        setStatus('po-outcome-status', '無法載入匯入結果', false);
+  function outcomeHeaders(tenantId) {
+    return { 'X-Tenant-Id': tenantId, Accept: 'application/json' };
+  }
+
+  function outcomeUrl(offset) {
+    return '/api/pages/portfolio/outcomes?offset=' + encodeURIComponent(String(offset)) + '&limit=' + OUTCOME_PAGE;
+  }
+
+  function readOutcomeResponse(response) {
+    return response.text().then(function (text) {
+      var body = null;
+      try { body = text ? JSON.parse(text) : null; } catch (err) { body = null; }
+      return { ok: response.ok, body: body };
+    });
+  }
+
+  function loadOutcomes(tenantId, token, offset, preferLatest) {
+    var generation = ++listGeneration;
+    var start = preferLatest ? 0 : pageCount(offset);
+    var pageShown = false;
+    listBusy = true;
+    disablePager();
+
+    function stale() {
+      return token !== epoch || generation !== listGeneration;
+    }
+
+    function failLoad(message) {
+      if (stale()) return;
+      setStatus('po-outcome-status', message, false);
+    }
+
+    function showOutcomePage(body) {
+      renderOutcomes(body);
+      if (!unverified(body)) {
+        hidePager();
         return;
       }
-      renderOutcomes(result.body);
-    }).catch(function () {
-      if (token !== epoch) return;
-      setStatus('po-outcome-status', '網路錯誤，請再試一次', false);
-    });
+      noteOutcomeLoaded();
+      renderPager(body);
+      pageShown = true;
+    }
+
+    function choosePage(result) {
+      if (stale()) return null;
+      if (!result.ok || !result.body) {
+        failLoad('無法載入匯入結果');
+        return null;
+      }
+      if (!unverified(result.body)) {
+        showOutcomePage(result.body);
+        return null;
+      }
+      var total = pageCount(result.body.total);
+      var limit = pageCount(result.body.limit) || OUTCOME_PAGE;
+      var count = Array.isArray(result.body.items) ? result.body.items.length : 0;
+      var last = total > 0 ? Math.floor((total - 1) / limit) * limit : 0;
+      var jumpLatest = !!preferLatest && last !== start;
+      var pastEnd = !preferLatest && start > 0 && count === 0 && total > 0 && last !== start;
+      if (!jumpLatest && !pastEnd) {
+        showOutcomePage(result.body);
+        return null;
+      }
+      return last;
+    }
+
+    return fetch(outcomeUrl(start), { headers: outcomeHeaders(tenantId) })
+      .then(readOutcomeResponse)
+      .then(function (result) {
+        var last = choosePage(result);
+        if (last == null) return null;
+        return fetch(outcomeUrl(last), { headers: outcomeHeaders(tenantId) }).then(readOutcomeResponse);
+      })
+      .then(function (page) {
+        if (!page) return;
+        if (stale()) return;
+        if (!page.ok || !page.body) {
+          failLoad('無法載入匯入結果');
+          return;
+        }
+        showOutcomePage(page.body);
+      })
+      .catch(function () {
+        failLoad('網路錯誤，請再試一次');
+      })
+      .then(function () {
+        if (generation !== listGeneration) return;
+        listBusy = false;
+        if (!pageShown) restorePagerButtons();
+      });
   }
 
   function openDialog(title, snapshot) {
@@ -292,7 +436,7 @@
     });
   }
 
-  function finishFlight(token, tenantId) {
+  function finishFlight(token, tenantId, preferLatest) {
     if (token !== epoch) {
       inflight = false;
       setActionsDisabled(false);
@@ -304,7 +448,7 @@
     var dlg = $('po-outcomes-dialog');
     if (dlg && dlg.open) dlg.close('ok');
     pending = null;
-    loadOutcomes(tenantId, epoch);
+    loadOutcomes(tenantId, epoch, preferLatest ? 0 : outcomeOffset, !!preferLatest);
   }
 
   function failFlight(message) {
@@ -354,7 +498,7 @@
           return;
         }
         setStatus('po-outcome-status', '已匯入。市場狀態 MARKET_UNVERIFIED。需求為估計值。', true);
-        finishFlight(token, snapshot.tenant);
+        finishFlight(token, snapshot.tenant, true);
         return;
       }
       if (snapshot.kind === 'rank') {
@@ -362,14 +506,14 @@
           failFlight('排名無法顯示為成功：市場或需求標記不正確');
           return;
         }
-        finishFlight(token, snapshot.tenant);
+        finishFlight(token, snapshot.tenant, false);
         return;
       }
       if (!renderSubs(result.body)) {
         failFlight('替代料回應無效，未禁止自動換料');
         return;
       }
-      finishFlight(token, snapshot.tenant);
+      finishFlight(token, snapshot.tenant, false);
     }).catch(function () {
       if (token !== epoch) {
         inflight = false;
@@ -420,6 +564,20 @@
       unlockFields();
       pending = null;
     });
+    var prevBtn = $('po-outcome-prev');
+    var nextBtn = $('po-outcome-next');
+    if (prevBtn) {
+      prevBtn.addEventListener('click', function () {
+        if (inflight || listBusy || !outcomeHasPrev) return;
+        loadOutcomes(tenant(), epoch, Math.max(0, outcomeOffset - outcomeLimit), false);
+      });
+    }
+    if (nextBtn) {
+      nextBtn.addEventListener('click', function () {
+        if (inflight || listBusy || !outcomeHasNext) return;
+        loadOutcomes(tenant(), epoch, outcomeOffset + outcomeLimit, false);
+      });
+    }
     var tenantInput = $('po-tenant');
     if (tenantInput) {
       tenantInput.addEventListener('input', function () {
@@ -431,10 +589,10 @@
         dialogError('');
         clearPanels();
         if (dlg.open) dlg.close('cancel');
-        loadOutcomes(tenant(), epoch);
+        loadOutcomes(tenant(), epoch, 0, true);
       });
     }
-    loadOutcomes(tenant(), epoch);
+    loadOutcomes(tenant(), epoch, 0, true);
   }
 
   if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', wire);

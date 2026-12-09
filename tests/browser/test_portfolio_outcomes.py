@@ -3,13 +3,18 @@
 from __future__ import annotations
 
 import json
+import uuid
 from typing import Any
+from urllib.parse import parse_qs, urlparse
 
+import httpx
 import pytest
-from playwright.sync_api import Page, expect
+from playwright.sync_api import Page, Route, expect
 
 from tests.browser.conftest import assert_markup_inert
 from tests.browser.test_admin_post_flows import _click_anyway, _goto, _release
+
+OUTCOME_PAGE = 50
 
 pytestmark = pytest.mark.browser
 
@@ -150,3 +155,131 @@ def test_rank_and_substitution_panels_show_unverified_labels(admin_page: Page, a
     posted = subs.value.request.post_data_json
     assert isinstance(posted, dict)
     assert posted["material"] == XSS
+
+
+def _outcome_offsets(urls: list[str]) -> list[str]:
+    found: list[str] = []
+    for url in urls:
+        if "/api/pages/portfolio/outcomes" not in url:
+            continue
+        query = parse_qs(urlparse(url).query)
+        if "offset" in query:
+            found.append(query["offset"][0])
+    return found
+
+
+def _seed_outcome_page(base: str, token: str) -> tuple[str, str]:
+    headers = {"X-Tenant-Id": "sonaqueen-home"}
+    with httpx.Client(base_url=base, timeout=10.0) as client:
+        for index in range(OUTCOME_PAGE + 1):
+            response = client.post(
+                "/api/pages/portfolio/outcomes",
+                headers=headers,
+                json={
+                    "idempotencyKey": f"{token}-{index}",
+                    "source": "FIXTURE",
+                    "format": "json",
+                    "text": json.dumps([{"skuId": f"{token}-{index:02d}"}]),
+                    "window": "week",
+                },
+            )
+            assert response.status_code == 200, response.text
+        rows: list[dict[str, Any]] = []
+        offset = 0
+        while True:
+            listed = client.get(
+                "/api/pages/portfolio/outcomes",
+                headers=headers,
+                params={"offset": offset, "limit": 100},
+            )
+            assert listed.status_code == 200, listed.text
+            body = listed.json()
+            page = body["items"]
+            assert isinstance(page, list)
+            rows.extend(page)
+            offset += len(page)
+            if not page or offset >= body["total"]:
+                break
+    assert len(rows) >= OUTCOME_PAGE + 1
+    newest = rows[-1]["rows"][0]["skuId"]
+    older = rows[-(OUTCOME_PAGE + 1)]["rows"][0]["skuId"]
+    assert isinstance(newest, str) and isinstance(older, str)
+    assert newest != older
+    return newest, older
+
+
+def test_outcome_pages_reach_past_the_first_page_and_a_new_import(admin_page: Page, admin_server: dict[str, Any]) -> None:
+    page = admin_page
+    base = admin_server["base_url"]
+    token = "p1200-" + uuid.uuid4().hex[:8]
+    newest, older = _seed_outcome_page(base, token)
+    gets: list[str] = []
+
+    def remember(response: Any) -> None:
+        if response.request.method == "GET" and "/api/pages/portfolio/outcomes" in response.url:
+            gets.append(response.url)
+
+    page.on("response", remember)
+    _goto(page, base, "/admin/portfolio", "#po-outcome-pager")
+    expect(page.locator("#po-outcome-list")).to_contain_text(newest)
+    expect(page.locator("#po-outcome-list")).not_to_contain_text(older)
+    expect(page.locator("#po-outcome-page")).to_contain_text("共")
+    expect(page.locator("#po-outcome-next")).to_be_disabled()
+    expect(page.locator("#po-outcome-prev")).to_be_enabled()
+    offsets = _outcome_offsets(gets)
+    assert "0" in offsets
+    assert any(item != "0" for item in offsets)
+
+    page.locator("#po-outcome-prev").click()
+    expect(page.locator("#po-outcome-list")).to_contain_text(older)
+    expect(page.locator("#po-outcome-list")).not_to_contain_text(newest)
+    expect(page.locator("#po-outcome-next")).to_be_enabled()
+
+    pending: list[Route] = []
+
+    def hold_gets(route: Route) -> None:
+        if route.request.method == "GET" and "/api/pages/portfolio/outcomes" in route.request.url:
+            pending.append(route)
+            return
+        route.continue_()
+
+    page.route("**/api/pages/portfolio/outcomes**", hold_gets)
+    page.locator("#po-outcome-next").click()
+    page.wait_for_function("() => document.getElementById('po-outcome-next').disabled")
+    _click_anyway(page, "po-outcome-next")
+    assert len(pending) == 1
+    held = pending[0]
+    fetched = httpx.get(held.request.url, headers={"X-Tenant-Id": "sonaqueen-home"}, timeout=10.0)
+    assert fetched.status_code == 200, fetched.text
+    held.fulfill(status=200, content_type="application/json", body=fetched.text)
+    page.unroute("**/api/pages/portfolio/outcomes**")
+    expect(page.locator("#po-outcome-list")).to_contain_text(newest)
+    expect(page.locator("#po-outcome-list")).not_to_contain_text(older)
+    expect(page.locator("#po-outcome-next")).to_be_disabled()
+
+    fresh = "<img src=x onerror=window.__fox3dXss=1>"
+    _open_outcome_dialog(page, key=token + "-fresh", text=json.dumps([{"skuId": fresh}], ensure_ascii=False))
+    page.locator("#po-outcomes-ok").click()
+    expect(page.locator("#po-outcome-list")).to_contain_text(fresh)
+    expect(page.locator("#po-outcome-list")).not_to_contain_text(older)
+    expect(page.locator("#po-outcome-status")).to_contain_text("已匯入")
+    expect(page.locator("#po-outcome-next")).to_be_disabled()
+    assert_markup_inert(page)
+
+    label = page.locator("#po-outcome-page").inner_text()
+
+    def abort_gets(route: Route) -> None:
+        if route.request.method == "GET" and "/api/pages/portfolio/outcomes" in route.request.url:
+            route.abort()
+            return
+        route.continue_()
+
+    page.route("**/api/pages/portfolio/outcomes**", abort_gets)
+    page.locator("#po-outcome-prev").click()
+    expect(page.locator("#po-outcome-status")).to_contain_text("網路錯誤")
+    assert "ok" not in (page.locator("#po-outcome-status").get_attribute("class") or "").split()
+    assert "已匯入" not in page.locator("#po-outcome-status").inner_text()
+    expect(page.locator("#po-outcome-list")).to_contain_text(fresh)
+    assert page.locator("#po-outcome-page").inner_text() == label
+    expect(page.locator("#po-outcome-prev")).to_be_enabled()
+    expect(page.locator("#po-outcome-next")).to_be_disabled()
