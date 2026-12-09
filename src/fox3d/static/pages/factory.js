@@ -1522,6 +1522,9 @@
         } else if (state.quotes.length) {
           loadQuoteDetail(state.quotes[0].quoteId);
         }
+        if (stateRes.ok && stateRes.data) {
+          document.dispatchEvent(new CustomEvent('factory-state-refreshed'));
+        }
       })
       .catch(function (err) {
         $('fc-types-state').hidden = false;
