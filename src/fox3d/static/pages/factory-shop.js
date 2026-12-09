@@ -191,6 +191,7 @@
     wrap.hidden = holes.length === 0;
     holes.forEach(function (hole) {
       var tr = el('tr');
+      tr.appendChild(el('td', null, hole.cabinetId || hole.productId || ''));
       ['partId', 'face', 'x', 'y', 'diameter', 'depth', 'purpose'].forEach(function (key) {
         tr.appendChild(el('td', null, hole[key] == null ? '' : hole[key]));
       });

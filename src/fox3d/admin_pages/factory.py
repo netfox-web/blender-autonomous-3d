@@ -315,7 +315,13 @@ def _shop_packet(run: dict[str, Any]) -> dict[str, Any]:
         assigned = registry.assign(spec)
         compat = registry.compatibility(spec)
         cabinet_id = str(cabinet.get("cabinetId") or spec.productId)
-        hole_dumps = [hole.model_dump(mode="json") for hole in drilling.holes]
+        product_id = str(spec.productId)
+        hole_dumps: list[dict[str, Any]] = []
+        for hole in drilling.holes:
+            dumped = hole.model_dump(mode="json")
+            dumped["cabinetId"] = cabinet_id
+            dumped["productId"] = product_id
+            hole_dumps.append(dumped)
         holes.extend(hole_dumps)
         panels = cutting.panels
         panel_count += len(panels)
