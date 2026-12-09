@@ -44,6 +44,8 @@
   var rdPendingGenerate = null;
   var rdPendingApprove = null;
   var rdSoftLimitWarnActive = false;
+  var quoteDetailReqSeq = 0;
+  var refreshAllSeq = 0;
 
   var state = {
     productTypeCodes: [],
@@ -465,6 +467,8 @@
 
   function loadQuoteDetail(quoteId) {
     if (!quoteId) return;
+    var reqSeq = ++quoteDetailReqSeq;
+    var tenantAtReq = currentTenant();
     $('qd-empty').hidden = false;
     $('qd-empty').className = 'fc-state';
     $('qd-empty').textContent = '正在讀取報價單 ' + quoteId + ' 明細…';
@@ -472,6 +476,7 @@
     $('qd-approve-confirm').hidden = true;
 
     apiFetch('/api/factory/quotes/' + encodeURIComponent(quoteId)).then(function (res) {
+      if (reqSeq !== quoteDetailReqSeq || tenantAtReq !== currentTenant()) return;
       if (!res.ok) {
         $('qd-empty').hidden = false;
         $('qd-empty').className = 'fc-state error';
@@ -1455,6 +1460,8 @@
 
   // ---- 資料載入 ------------------------------------------------------------
   function refreshAll() {
+    var refreshSeq = ++refreshAllSeq;
+    var tenantAtReq = currentTenant();
     $('fc-types-state').hidden = false;
     $('fc-types-state').className = 'fc-state';
     $('fc-types-state').textContent = '載入商品類型與工廠資料中…';
@@ -1466,6 +1473,7 @@
       apiFetch('/api/factory/quotes?limit=100')
     ])
       .then(function (results) {
+        if (refreshSeq !== refreshAllSeq || tenantAtReq !== currentTenant()) return;
         var typesRes = results[0];
         var stateRes = results[1];
         var quotesRes = results[2];
@@ -1522,8 +1530,12 @@
         } else if (state.quotes.length) {
           loadQuoteDetail(state.quotes[0].quoteId);
         }
+        if (stateRes.ok && stateRes.data) {
+          document.dispatchEvent(new CustomEvent('factory-state-refreshed'));
+        }
       })
       .catch(function (err) {
+        if (refreshSeq !== refreshAllSeq || tenantAtReq !== currentTenant()) return;
         $('fc-types-state').hidden = false;
         $('fc-types-state').className = 'fc-state error';
         $('fc-types-state').textContent = '連線失敗：' + err;

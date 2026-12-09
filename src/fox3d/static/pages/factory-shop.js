@@ -4,6 +4,8 @@
 
   var shopInFlight = false;
   var pendingSnapshot = null;
+  var runsReqSeq = 0;
+  var packetSeq = 0;
 
   function $(id) {
     return document.getElementById(id);
@@ -198,6 +200,68 @@
     });
   }
 
+  function clearPacketView(clearRunId) {
+    var summary = $('sh-summary');
+    if (summary) {
+      summary.hidden = true;
+      summary.textContent = '';
+    }
+    ['sh-issues-wrap', 'sh-edges-wrap', 'sh-holes-wrap'].forEach(function (id) {
+      var node = $(id);
+      if (node) node.hidden = true;
+    });
+    ['sh-issues-tbody', 'sh-edges-tbody', 'sh-holes-tbody'].forEach(function (id) {
+      var node = $(id);
+      if (node) node.textContent = '';
+    });
+    var note = $('sh-holes-note');
+    if (note) {
+      note.hidden = true;
+      note.textContent = '';
+    }
+    var pre = $('sh-result');
+    if (pre) {
+      pre.hidden = true;
+      pre.textContent = '';
+    }
+    setStatus('');
+    if (clearRunId) {
+      var input = $('sh-run-id');
+      if (input) input.value = '';
+    }
+  }
+
+  function closeShopDialog() {
+    pendingSnapshot = null;
+    var dialog = $('sh-confirm');
+    if (!dialog) return;
+    if (dialog.open) {
+      dialog.returnValue = 'cancel';
+      dialog.close();
+    } else {
+      dialog.returnValue = '';
+    }
+    setLocked(false);
+  }
+
+  function abandonTenantView() {
+    runsReqSeq += 1;
+    packetSeq += 1;
+    shopInFlight = false;
+    setBusy(false);
+    closeShopDialog();
+    clearPacketView(true);
+    var tbody = $('sh-runs-tbody');
+    var wrap = $('sh-runs-wrap');
+    var empty = $('sh-runs-empty');
+    if (tbody) tbody.textContent = '';
+    if (wrap) wrap.hidden = true;
+    if (empty) {
+      empty.hidden = false;
+      empty.textContent = '清單載入中…';
+    }
+  }
+
   function renderPacket(res) {
     var pre = $('sh-result');
     var data = (res && res.data) || {};
@@ -272,8 +336,12 @@
   }
 
   function loadRuns() {
+    var seq = ++runsReqSeq;
+    var tenantAtReq = tenant();
     apiGet('/api/pages/factory/state').then(function (res) {
+      if (seq !== runsReqSeq || tenantAtReq !== tenant()) return;
       if (!res.ok) {
+        renderRuns([]);
         var empty = $('sh-runs-empty');
         if (empty) {
           empty.hidden = false;
@@ -298,19 +366,13 @@
     }
     shopInFlight = true;
     setBusy(true);
+    var seq = ++packetSeq;
+    var tenantAtReq = tenant();
     apiGet('/api/pages/factory/runs/' + encodeURIComponent(snap.runId) + '/shop-packet')
       .then(function (res) {
+        if (seq !== packetSeq || tenantAtReq !== tenant()) return;
         if (!res.ok || res.status === 0) {
-          $('sh-summary').hidden = true;
-          $('sh-issues-wrap').hidden = true;
-          $('sh-edges-wrap').hidden = true;
-          $('sh-holes-wrap').hidden = true;
-          $('sh-holes-tbody').textContent = '';
-          var note = $('sh-holes-note');
-          if (note) {
-            note.hidden = true;
-            note.textContent = '';
-          }
+          clearPacketView(false);
           var pre = $('sh-result');
           if (pre) {
             pre.hidden = false;
@@ -324,6 +386,7 @@
         renderPacket(res);
       })
       .finally(function () {
+        if (seq !== packetSeq) return;
         shopInFlight = false;
         setBusy(false);
       });
@@ -377,6 +440,14 @@
 
   document.addEventListener('DOMContentLoaded', function () {
     if (!$('fc-shop-form')) return;
+    var tenantInput = $('fc-tenant');
+    if (tenantInput) {
+      tenantInput.addEventListener('input', abandonTenantView);
+      tenantInput.addEventListener('change', abandonTenantView);
+    }
+    document.addEventListener('factory-state-refreshed', function () {
+      loadRuns();
+    });
     loadRuns();
     wireUi();
   });
