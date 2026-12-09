@@ -82,3 +82,50 @@ def test_real_recipe_tenant_isolation_and_geometry(setup):
     Image.new('RGB', (1200, 1200), 'red').save(image, format='PNG')
     print_assets.import_asset(root, 'tenant-b', image.getvalue(), 'image.png')
     assert client.post(url, headers={'X-Tenant-Id': 'tenant-b'}, json={**body, 'sku': 'LI-D40'}).status_code == 404
+
+
+def _client_with_image(tmp_path, image_format: str):
+    image = io.BytesIO()
+    Image.new('RGB', (1200, 1200), 'red').save(image, format=image_format)
+    ext = {'PNG': 'png', 'JPEG': 'jpg', 'TIFF': 'tif'}[image_format]
+    asset = print_assets.import_asset(tmp_path, 'tenant-a', image.getvalue(), f'image.{ext}')
+    app = FastAPI()
+    app.include_router(print_router(lambda: SimpleNamespace(root=tmp_path)))
+    client = TestClient(app, headers={'X-Tenant-Id': 'tenant-a'})
+    body = {'idempotencyKey': f'format-{image_format}', 'assetId': asset['id'], 'widthMm': 100, 'heightMm': 100, 'fit': 'CONTAIN'}
+    return client, body
+
+
+@pytest.mark.parametrize('image_format', ['PNG', 'JPEG', 'TIFF'])
+def test_imported_raster_formats_preflight_print_ready(tmp_path, image_format):
+    client, body = _client_with_image(tmp_path, image_format)
+    response = client.post('/api/print-workspace/preflight/checks', json=body)
+    assert response.status_code == 200, response.text
+    payload = response.json()
+    assert payload['printReady'] is True
+    assert payload['artworkPreflight']['ok'] is True
+    assert 'unknown_format' not in payload['artworkPreflight']['findings']
+
+
+def test_idempotency_rejects_changed_request(setup):
+    _, client, body = setup
+    url = '/api/print-workspace/preflight/checks'
+    first = client.post(url, json=body)
+    assert first.status_code == 200
+    replay = client.post(url, json=body)
+    assert replay.status_code == 200
+    assert replay.json() == first.json()
+    conflict = client.post(url, json={**body, 'widthMm': 1000})
+    assert conflict.status_code == 409
+
+
+def test_idempotency_conflict_parallel_retries(setup):
+    _, client, body = setup
+    url = '/api/print-workspace/preflight/checks'
+    assert client.post(url, json=body).status_code == 200
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        outcomes = list(pool.map(
+            lambda _: client.post(url, json={**body, 'assetId': 'b' * 64}).status_code,
+            range(4),
+        ))
+    assert all(code == 409 for code in outcomes)

@@ -11,6 +11,7 @@ from pydantic import BaseModel, ConfigDict, Field
 
 from fox3d import print_assets
 from fox3d.artwork import ArtworkError, _fit_rect, derive_printable_surfaces, effective_dpi, evaluate_placement_policy
+from fox3d.ids import stable_hash
 from fox3d.packv2 import artwork_preflight
 from fox3d.recipe_3d import build_recipe_spec
 from fox3d.recipe_workbench import RecipeWorkbench
@@ -24,6 +25,16 @@ class Check(BaseModel):
     heightMm: float = Field(gt=0, le=5000)
     fit: Literal['CONTAIN', 'COVER']
     sku: str | None = Field(default=None, min_length=1, max_length=120)
+
+
+def _request_fingerprint(body: Check) -> str:
+    return stable_hash({
+        'assetId': body.assetId,
+        'widthMm': body.widthMm,
+        'heightMm': body.heightMm,
+        'fit': body.fit,
+        'sku': body.sku,
+    })
 
 
 def preflight_router(provider):
@@ -40,12 +51,25 @@ def preflight_router(provider):
         workspace.mkdir(parents=True, exist_ok=True)
         # SQLite's write transaction serializes separate threads and processes, including
         # the expensive evaluation. A replay returns the original stored result.
+        fingerprint = _request_fingerprint(body)
         with sqlite3.connect(workspace / 'preflight.sqlite3', timeout=30) as con:
-            con.execute('CREATE TABLE IF NOT EXISTS checks (key TEXT PRIMARY KEY, result TEXT NOT NULL)')
+            con.execute(
+                'CREATE TABLE IF NOT EXISTS checks (key TEXT PRIMARY KEY, fingerprint TEXT, result TEXT NOT NULL)'
+            )
+            if 'fingerprint' not in {r[1] for r in con.execute('PRAGMA table_info(checks)')}:
+                try:
+                    con.execute('ALTER TABLE checks ADD COLUMN fingerprint TEXT')
+                except sqlite3.OperationalError:
+                    pass
             con.execute('BEGIN IMMEDIATE')
-            row = con.execute('SELECT result FROM checks WHERE key=?', (body.idempotencyKey,)).fetchone()
+            row = con.execute(
+                'SELECT fingerprint, result FROM checks WHERE key=?', (body.idempotencyKey,)
+            ).fetchone()
             if row:
-                return json.loads(row[0])
+                stored_fp, stored_result = row[0], row[1]
+                if stored_fp and stored_fp != fingerprint:
+                    raise HTTPException(409, '冪等鍵已用於不同請求')
+                return json.loads(stored_result)
             try:
                 meta, _ = print_assets.asset(root, x_tenant_id, body.assetId)
                 surface: dict[str, Any] = {'widthMm': body.widthMm, 'heightMm': body.heightMm, 'keepOuts': []}
@@ -77,7 +101,10 @@ def preflight_router(provider):
                           'surface': surface, 'placement': placed, **policy,
                           'printReady': bool(policy['printReady'] and preflight['ok']),
                           'artworkPreflight': preflight, 'physicalPrintValidated': False}
-                con.execute('INSERT INTO checks VALUES (?, ?)', (body.idempotencyKey, json.dumps(result)))
+                con.execute(
+                    'INSERT INTO checks (key, fingerprint, result) VALUES (?, ?, ?)',
+                    (body.idempotencyKey, fingerprint, json.dumps(result)),
+                )
                 return result
             except (print_assets.NotFoundError, KeyError) as exc:
                 raise HTTPException(404, '找不到指定資料') from exc
