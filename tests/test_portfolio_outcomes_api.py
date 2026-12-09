@@ -230,6 +230,14 @@ def test_outcome_rejects_live_source_malformed_payload_and_limits(platform: Plat
 
 
 def _candidate(candidate_id: str, tenant: str, portfolio_id: str, **extra: Any) -> dict[str, Any]:
+    dfm = {"engineeringOk": True, "conservationOk": True}
+    supplied_dfm = extra.pop("dfm", None)
+    if isinstance(supplied_dfm, dict):
+        dfm.update(supplied_dfm)
+    commercial: dict[str, Any] = {}
+    supplied_commercial = extra.pop("commercial", None)
+    if isinstance(supplied_commercial, dict):
+        commercial.update(supplied_commercial)
     rec = {
         "candidateId": candidate_id,
         "tenantId": tenant,
@@ -237,8 +245,8 @@ def _candidate(candidate_id: str, tenant: str, portfolio_id: str, **extra: Any) 
         "productId": extra.pop("productId", candidate_id),
         "kind": extra.pop("kind", "OPEN_SHELF"),
         "state": "CANDIDATE",
-        "dfm": {},
-        "commercial": {},
+        "dfm": dfm,
+        "commercial": commercial,
     }
     rec.update(extra)
     return rec
@@ -749,3 +757,132 @@ def test_rank_lineage_does_not_mix_versions_or_follow_import_order(platform: Pla
     assert _one(csv_ranked, "sku-csv", 3)["rankScore"] == pytest.approx(0.45)
     assert _one(csv_ranked, "sku-csv", 4)["rankScore"] == pytest.approx(0.5)
     assert csv_ranked["marketUsed"] is True
+
+
+def test_rank_omits_ineligible_candidates_from_competitive_scores(platform: Platform) -> None:
+    client = _client(platform)
+    portfolio_id = _portfolio(client, H)
+    other_portfolio = _portfolio(client, H)
+    foreign_portfolio = _portfolio(client, H_B)
+
+    def add(
+        cid: str,
+        sku: str,
+        *,
+        tenant: str = TENANT,
+        portfolio: str = portfolio_id,
+        state: str | None = "CANDIDATE",
+        util: float = 0.99,
+        dfm: dict[str, Any] | None = None,
+        commercial: dict[str, Any] | None = None,
+    ) -> dict[str, Any]:
+        flags: dict[str, Any] = {
+            "utilization": util,
+            "trueWasteRatio": 0.0,
+            "engineeringOk": True,
+            "conservationOk": True,
+        }
+        if dfm:
+            flags.update(dfm)
+        rec = _candidate(
+            cid,
+            tenant,
+            portfolio,
+            productId=sku,
+            kind=sku,
+            dfm=flags,
+            commercial=commercial or {},
+        )
+        if state is None:
+            rec.pop("state", None)
+        else:
+            rec["state"] = state
+        platform.portfolio.candidates[cid] = rec
+        return rec
+
+    add("keep", "sku-keep", util=0.5)
+    add("short", "sku-short", util=0.4, state="SHORTLISTED")
+    add("wait", "sku-wait", util=0.3, state="WAITING_PRODUCT_APPROVAL")
+    add("approved", "sku-approved", util=0.2, state="APPROVED_FOR_PROTOTYPE")
+    add("nostate", "sku-no-state", util=0.1, state=None)
+    add("reject", "sku-reject-dfm", state="REJECTED_DFM")
+    add("needs", "sku-needs-input", state="NEEDS_INPUT")
+    add("super", "sku-superseded", state="SUPERSEDED")
+    add("bad-eng", "sku-bad-eng", dfm={"engineeringOk": False})
+    add("bad-cons", "sku-bad-cons", dfm={"conservationOk": False})
+    add("zero-eng", "sku-zero-eng", dfm={"engineeringOk": 0})
+    missing = add("missing-flag", "sku-missing-flag")
+    missing["dfm"].pop("conservationOk")
+    add("stale", "sku-stale", commercial={"stale": True, "grossMargin": 0.99})
+    shaped = add("bad-shape", "sku-bad-shape")
+    shaped["dfm"] = ["not-a-map"]
+    add("other-port", "sku-other-portfolio", portfolio=other_portfolio)
+    add("foreign", "sku-foreign", tenant=OTHER, portfolio=foreign_portfolio)
+
+    imported = _post_outcome(
+        client,
+        "reject-market",
+        source="IMPORTED",
+        text='[{"skuId":"sku-reject-dfm","margin":0.8}]',
+    )
+    assert imported.status_code == 200, imported.text
+    hidden = (
+        "sku-reject-dfm",
+        "sku-needs-input",
+        "sku-superseded",
+        "sku-bad-eng",
+        "sku-bad-cons",
+        "sku-zero-eng",
+        "sku-missing-flag",
+        "sku-stale",
+        "sku-bad-shape",
+        "sku-other-portfolio",
+        "sku-foreign",
+    )
+    eligible = ["sku-keep", "sku-short", "sku-wait", "sku-approved", "sku-no-state"]
+    states = {cid: rec.get("state", None) for cid, rec in platform.portfolio.candidates.items()}
+    factory_rankings = set(platform.portfolio.rankings)
+
+    body = _rank(client, H, portfolio_id)
+    again = _rank(client, H, portfolio_id)
+    assert [row["productId"] for row in body["ranked"]] == eligible
+    assert [row["productId"] for row in again["ranked"]] == eligible
+    keep = body["ranked"][0]
+    assert keep["rankScore"] == pytest.approx(0.5)
+    assert keep["rankSource"] == "ENGINEERING_MATERIAL_ONLY"
+    assert keep["market"] == "MARKET_UNVERIFIED"
+    assert body["marketUsed"] is False
+    assert again["marketUsed"] is False
+    assert all(isinstance(row.get("rankScore"), int | float) and row["rankScore"] > 0 for row in body["ranked"])
+    blob = json.dumps(body)
+    for sku in hidden:
+        assert sku not in blob
+    assert "Traceback" not in blob
+    assert str(platform.root) not in blob
+    assert {cid: rec.get("state", None) for cid, rec in platform.portfolio.candidates.items()} == states
+    assert set(platform.portfolio.rankings) == factory_rankings
+
+    fetched = client.get(f"{BASE}/rankings/{body['rankingId']}", headers=H)
+    assert fetched.status_code == 200, fetched.text
+    assert [row["productId"] for row in fetched.json()["ranked"]] == eligible
+    assert client.get(f"{BASE}/rankings/{body['rankingId']}", headers=H_B).status_code == 404
+
+    foreign_body = _rank(client, H_B, foreign_portfolio)
+    assert [row["productId"] for row in foreign_body["ranked"]] == ["sku-foreign"]
+    assert "sku-keep" not in json.dumps(foreign_body)
+    assert client.get(f"{BASE}/rankings/{foreign_body['rankingId']}", headers=H).status_code == 404
+
+    alone = _portfolio(client, H)
+    add("alone", "sku-alone", portfolio=alone, state="REJECTED_DFM", util=0.95)
+    alone_market = _post_outcome(
+        client,
+        "alone-market",
+        source="IMPORTED",
+        text='[{"skuId":"sku-alone","margin":0.8}]',
+    )
+    assert alone_market.status_code == 200, alone_market.text
+    empty = _rank(client, H, alone)
+    assert empty["ranked"] == []
+    assert empty["marketUsed"] is False
+    assert "sku-alone" not in json.dumps(empty)
+    assert "Traceback" not in json.dumps(empty)
