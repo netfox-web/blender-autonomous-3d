@@ -47,8 +47,10 @@ _SPACE_FLAT_KEYS = (
     "beams",
     "sockets",
 )
-_POSITIVE_NUMBER_KEYS = frozenset({"width", "height", "depth", "length", "thickness", "depthMm", "keepOutExtraMm"})
-_NON_NEGATIVE_NUMBER_KEYS = frozenset({"sill", "startMm", "endMm", "z0", "z1", "x", "y", "gap", "minClearance"})
+_POSITIVE_NUMBER_KEYS = frozenset({"width", "height", "depth", "length", "thickness", "depthMm"})
+_NON_NEGATIVE_NUMBER_KEYS = frozenset(
+    {"sill", "startMm", "endMm", "z0", "z1", "x", "y", "gap", "minClearance", "keepOutExtraMm"}
+)
 _NON_FINITE_TOKENS = frozenset({"nan", "inf", "infinity", "+inf", "-inf", "+infinity", "-infinity"})
 
 FEATURES: dict[str, str] = {

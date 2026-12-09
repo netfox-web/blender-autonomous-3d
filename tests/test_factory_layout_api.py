@@ -146,6 +146,74 @@ def test_invalid_layout_input_returns_422(client: TestClient, body: dict) -> Non
     assert res.status_code == 422
 
 
+def _opening_room(*, keep_out_extra: Any) -> dict[str, Any]:
+    """Door leaves a 440 mm strip. Zero extra keeps it placeable; 40 mm consumes it."""
+    return {
+        "wallName": "N",
+        "productTypes": ["STORAGE_CABINET"],
+        "gap": 20,
+        "minClearance": 10,
+        "symmetric": True,
+        "space": {
+            "width": 2000,
+            "depth": 3000,
+            "height": 2600,
+            "doors": [
+                {
+                    "kind": "door",
+                    "width": 1560,
+                    "height": 2400,
+                    "sill": 0,
+                    "startMm": 0,
+                    "keepOutExtraMm": keep_out_extra,
+                }
+            ],
+        },
+    }
+
+
+def test_layout_allows_zero_opening_keepout(client: TestClient, platform) -> None:
+    q0, r0, s0 = _counts(platform)
+    zero = client.post("/api/pages/factory/layouts", json=_opening_room(keep_out_extra=0), headers=HEADERS_A)
+    assert zero.status_code == 200
+    zero_body = zero.json()
+    legal = [candidate for candidate in zero_body["candidates"] if not candidate["rejected"]]
+    assert legal
+    starts = [float(place["startMm"]) for candidate in legal for place in candidate["placements"]]
+    assert starts
+    assert min(starts) >= 1560
+    assert zero_body["persisted"] is False
+    assert "Traceback" not in zero.text
+
+    again = client.post("/api/pages/factory/layouts", json=_opening_room(keep_out_extra=0), headers=HEADERS_A)
+    assert again.status_code == 200
+    constraints = client.post(
+        "/api/pages/factory/constraints",
+        json=_opening_room(keep_out_extra=0),
+        headers=HEADERS_A,
+    )
+    assert constraints.status_code == 200
+    assert constraints.json()["persisted"] is False
+    assert constraints.json()["legalLayoutCount"] >= 1
+
+    expanded = client.post("/api/pages/factory/layouts", json=_opening_room(keep_out_extra=40), headers=HEADERS_A)
+    assert expanded.status_code == 200
+    expanded_body = expanded.json()
+    assert expanded_body["legalLayoutCount"] == 0
+    assert any("0-1600" in " ".join(candidate.get("reasons") or []) for candidate in expanded_body["candidates"])
+
+    negative = client.post("/api/pages/factory/layouts", json=_opening_room(keep_out_extra=-1), headers=HEADERS_A)
+    assert negative.status_code == 422
+    assert "Traceback" not in negative.text
+    denied = client.post(
+        "/api/pages/factory/constraints",
+        json=_opening_room(keep_out_extra=-1),
+        headers=HEADERS_A,
+    )
+    assert denied.status_code == 422
+    assert _counts(platform) == (q0, r0, s0)
+
+
 def test_persist_true_creates_space_without_quote(client: TestClient, platform) -> None:
     q0, r0, s0 = _counts(platform)
     res = client.post(
