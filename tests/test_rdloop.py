@@ -75,6 +75,31 @@ def test_ranking_uses_only_real_market_and_is_stable():
     assert evidence_weighted_rank(candidates, outcomes[1:])["marketUsed"] is False
 
 
+def test_market_used_follows_matched_candidates_and_ignores_bad_margin():
+    real = [{"skuId": "z", "realMarketData": True, "margin": 0.4}]
+    assert evidence_weighted_rank([], real)["marketUsed"] is False
+    unmatched = evidence_weighted_rank(
+        [{"productId": "a", "kind": "A", "materialUtilization": 0.2}],
+        real,
+    )
+    assert unmatched["marketUsed"] is False
+    assert unmatched["ranked"][0]["rankSource"] == "ENGINEERING_MATERIAL_ONLY"
+    assert unmatched["ranked"][0]["rankScore"] == pytest.approx(0.2)
+    zero = evidence_weighted_rank(
+        [{"productId": "a", "kind": "A", "materialUtilization": 0.6, "trueScrap": 0.1}],
+        [{"skuId": "a", "realMarketData": True, "margin": 0}],
+    )
+    assert zero["marketUsed"] is True
+    assert zero["ranked"][0]["rankScore"] == pytest.approx(0.25)
+    bad = evidence_weighted_rank(
+        [{"productId": "a", "kind": "A", "materialUtilization": 0.6, "trueScrap": 0.1}],
+        [{"skuId": "a", "realMarketData": True, "margin": "bad"}],
+    )
+    assert bad["marketUsed"] is False
+    assert bad["ranked"][0]["rankSource"] == "ENGINEERING_MATERIAL_ONLY"
+    assert bad["ranked"][0]["rankScore"] == pytest.approx(0.5)
+
+
 def test_inventory_safety_veto_penalizes_score():
     candidates = [{"productId": "safe"}, {"productId": "vetoed"}]
     rows = inventory_rd_v2(candidates, safety={"vetoed": {"veto": True}})

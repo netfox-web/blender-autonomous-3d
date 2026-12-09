@@ -8,6 +8,7 @@
   <link rel="stylesheet" href="/admin/pages/assets/portfolio.css">
   <script defer src="/admin/recipes/assets/fox3d-shell.js"></script>
   <script defer src="/admin/pages/assets/portfolio.js"></script>
+  <script defer src="/admin/pages/assets/portfolio-outcomes.js"></script>
 </head>
 <body>
   <main class="po">
@@ -103,6 +104,65 @@
       <menu class="po-dialog-actions">
         <button type="button" id="po-confirm-cancel" value="cancel">取消</button>
         <button type="submit" id="po-confirm-ok" value="ok" class="po-btn po-btn-primary">確認</button>
+      </menu>
+    </form>
+  </dialog>
+
+  <section class="po-section" id="po-outcomes" aria-label="結果匯入與工程加權">
+    <h2>結果匯入與工程加權</h2>
+    <p class="po-muted">匯入來源只接受 FIXTURE、MANUAL、IMPORTED。成功匯入不會把市場標成已驗證，需求仍是估計值。替代料只供查閱。</p>
+    <form id="po-outcome-form" class="po-form">
+      <label>冪等鍵 <input id="po-outcome-key" name="idempotencyKey" maxlength="200" required spellcheck="false"></label>
+      <label>來源
+        <select id="po-outcome-source" name="source">
+          <option value="FIXTURE">FIXTURE</option>
+          <option value="MANUAL">MANUAL</option>
+          <option value="IMPORTED">IMPORTED</option>
+        </select>
+      </label>
+      <label>格式
+        <select id="po-outcome-format" name="format">
+          <option value="json">JSON</option>
+          <option value="csv">CSV</option>
+        </select>
+      </label>
+      <label>內容 <textarea id="po-outcome-text" name="text" rows="4" required spellcheck="false"></textarea></label>
+      <label>productVersion <input id="po-outcome-version" name="productVersion" maxlength="80" spellcheck="false"></label>
+      <label>releaseId <input id="po-outcome-release" name="releaseId" maxlength="200" spellcheck="false"></label>
+      <label>recipeId <input id="po-outcome-recipe" name="recipeId" maxlength="200" spellcheck="false"></label>
+      <label>window <input id="po-outcome-window" name="window" value="week" maxlength="80" required spellcheck="false"></label>
+      <button type="submit" id="po-outcome-submit" class="po-btn po-btn-primary">匯入結果</button>
+    </form>
+    <p id="po-outcome-status" class="po-muted" role="status"></p>
+    <div id="po-outcome-list"></div>
+
+    <h3>工程加權排名</h3>
+    <form id="po-eng-form" class="po-form">
+      <label>組合 ID（空白則用本租戶全部候選） <input id="po-eng-portfolio" maxlength="80" spellcheck="false"></label>
+      <button type="submit" id="po-eng-rank" class="po-btn">計算工程排名</button>
+    </form>
+    <p id="po-eng-status" class="po-muted" role="status"></p>
+    <div id="po-eng-result"></div>
+
+    <h3>替代料建議</h3>
+    <form id="po-sub-form" class="po-form">
+      <label>需求厚度 mm <input id="po-sub-thickness" value="18" inputmode="decimal" spellcheck="false"></label>
+      <label>材料 <input id="po-sub-material" value="WOOD_WHITE" maxlength="200" spellcheck="false"></label>
+      <button type="submit" id="po-sub-submit" class="po-btn">查詢替代料</button>
+    </form>
+    <p id="po-sub-status" class="po-muted" role="status"></p>
+    <div id="po-sub-result"></div>
+  </section>
+
+  <dialog id="po-outcomes-dialog" class="po-dialog">
+    <form method="dialog" id="po-outcomes-dialog-form">
+      <h2 id="po-outcomes-dialog-title">請確認</h2>
+      <p class="po-muted">開啟後欄位已快照並鎖定。取消不會送出。</p>
+      <p id="po-outcomes-snap" class="po-pre"></p>
+      <p id="po-outcomes-dialog-error" class="po-banner" hidden role="status"></p>
+      <menu class="po-dialog-actions">
+        <button type="button" id="po-outcomes-cancel" value="cancel">取消</button>
+        <button type="button" id="po-outcomes-ok" value="ok" class="po-btn po-btn-primary">確認送出</button>
       </menu>
     </form>
   </dialog>
