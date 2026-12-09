@@ -230,6 +230,18 @@
     </div>
   </main>
 
+  <section aria-labelledby="preflight-title">
+    <h2 id="preflight-title">圖稿落位與印刷預檢乾跑</h2>
+    <label>圖稿 ID <input id="pf-asset" type="text"></label>
+    <label>表面寬度 mm <input id="pf-width" type="number" min="0.01" max="5000"></label>
+    <label>表面高度 mm <input id="pf-height" type="number" min="0.01" max="5000"></label>
+    <label>落位 <select id="pf-fit"><option>CONTAIN</option><option>COVER</option></select></label>
+    <label>Recipe SKU（選填）<input id="pf-sku" type="text"></label>
+    <button id="pf-open" type="button">檢查圖稿</button>
+    <p id="pf-result" role="status"></p>
+    <dialog id="pf-dialog"><p id="pf-summary"></p><button id="pf-confirm" type="button">確認檢查</button><button id="pf-cancel" type="button">取消</button></dialog>
+  </section>
+  <script src="/admin/recipes/assets/print-preflight.js"></script>
   <script src="/admin/recipes/assets/fox3d-pagination.js"></script>
   <script src="/admin/recipes/assets/recipe-viewer.js"></script>
   <script src="/admin/recipes/assets/print-workspace.js"></script>

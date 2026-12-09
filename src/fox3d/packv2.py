@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import io
 import math
 from pathlib import Path
 from typing import Any, cast
+
+from PIL import Image
 
 from fox3d.packaging import BOX_FAMILIES, PAPERBOARD_SHEETS, PackagingEngineeringDefinition, product_fit
 
@@ -155,6 +158,15 @@ def validate_bleed(bleed: dict[str, Any], *, min_bleed: float = 3.0, min_safe: f
     return {"ok": not errors, "errors": errors, "completePrintPreflight": False, "label": "PARTIAL"}
 
 
+def _raster_px_findings(data: bytes, findings: list[str], meta: dict[str, Any]) -> None:
+    with Image.open(io.BytesIO(data)) as im:
+        im.load()
+        findings.append(f"px={im.width}x{im.height}")
+        dpi = meta.get("dpi")
+        if dpi:
+            findings.append(f"dpi_estimate={dpi}")
+
+
 def artwork_preflight(path: Path | None, *, meta: dict[str, Any] | None = None) -> dict[str, Any]:
     meta = meta or {}
     findings: list[str] = []
@@ -177,6 +189,18 @@ def artwork_preflight(path: Path | None, *, meta: dict[str, Any] | None = None) 
                 dpi = meta.get("dpi")
                 if dpi:
                     findings.append(f"dpi_estimate={dpi}")
+        elif data[:3] == b"\xff\xd8\xff":
+            findings.append("jpeg")
+            try:
+                _raster_px_findings(data, findings, meta)
+            except (OSError, Image.DecompressionBombError):
+                findings.append("corrupt_raster")
+        elif data[:4] in (b"II*\x00", b"MM\x00*"):
+            findings.append("tiff")
+            try:
+                _raster_px_findings(data, findings, meta)
+            except (OSError, Image.DecompressionBombError):
+                findings.append("corrupt_raster")
         else:
             findings.append("unknown_format")
         label = "REAL" if findings else "PARTIAL"
@@ -184,7 +208,7 @@ def artwork_preflight(path: Path | None, *, meta: dict[str, Any] | None = None) 
         findings.append("missing_asset")
         label = "PARTIAL"
     return {
-        "ok": "missing_asset" not in findings and "unknown_format" not in findings,
+        "ok": "missing_asset" not in findings and "unknown_format" not in findings and "corrupt_raster" not in findings,
         "findings": findings,
         "pageOrArtboard": meta.get("pageMm"),
         "colorSpace": meta.get("colorSpace") or "unverified",
