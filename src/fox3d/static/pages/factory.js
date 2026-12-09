@@ -32,6 +32,7 @@
   var RD_PAGE_LIMIT = 10;
   var RD_TEXT_SOFT_LIMIT = 2000;
   var RD_CONFIRM_PREVIEW_CHARS = 200;
+  var factoryReqSeq = 0;
   var rdHistoryReqSeq = 0;
   var rdDetailReqSeq = 0;
   var rdGenerateReqSeq = 0;
@@ -1455,6 +1456,8 @@
 
   // ---- 資料載入 ------------------------------------------------------------
   function refreshAll() {
+    var seq = ++factoryReqSeq;
+    var tenantAtReq = currentTenant();
     $('fc-types-state').hidden = false;
     $('fc-types-state').className = 'fc-state';
     $('fc-types-state').textContent = '載入商品類型與工廠資料中…';
@@ -1466,6 +1469,7 @@
       apiFetch('/api/factory/quotes?limit=100')
     ])
       .then(function (results) {
+        if (seq !== factoryReqSeq || tenantAtReq !== currentTenant()) return;
         var typesRes = results[0];
         var stateRes = results[1];
         var quotesRes = results[2];
@@ -1527,6 +1531,7 @@
         }
       })
       .catch(function (err) {
+        if (seq !== factoryReqSeq || tenantAtReq !== currentTenant()) return;
         $('fc-types-state').hidden = false;
         $('fc-types-state').className = 'fc-state error';
         $('fc-types-state').textContent = '連線失敗：' + err;
@@ -1564,6 +1569,7 @@
     }
 
     $('fc-tenant').addEventListener('input', function () {
+      factoryReqSeq++;
       rdGenerateReqSeq++;
       rdApproveReqSeq++;
       rdApprovePrepSeq++;
@@ -1583,6 +1589,7 @@
     });
 
     $('fc-tenant').addEventListener('change', function (e) {
+      factoryReqSeq++;
       rdGenerateReqSeq++;
       rdApproveReqSeq++;
       rdApprovePrepSeq++;
