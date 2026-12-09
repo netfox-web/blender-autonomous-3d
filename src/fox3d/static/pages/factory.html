@@ -9,6 +9,8 @@
   <script defer src="/admin/recipes/assets/fox3d-shell.js"></script>
   <script defer src="/admin/pages/assets/factory.js"></script>
   <script defer src="/admin/pages/assets/factory-layout.js"></script>
+  <script defer src="/admin/pages/assets/factory-shop.js"></script>
+  <script defer src="/admin/pages/assets/factory-constraints.js"></script>
 </head>
 <body>
   <main class="fc">
@@ -27,6 +29,8 @@
         <a href="#types" class="fc-chip">商品類型清單</a>
         <a href="#space-run" class="fc-chip">輸入空間與跑報價</a>
         <a href="#layout-preview" class="fc-chip">牆面配置預覽</a>
+        <a href="#shop-packet" class="fc-chip">施工包</a>
+        <a href="#keep-outs" class="fc-chip">門窗柱禁區</a>
         <a href="#quotes" class="fc-chip">報價明細與核准</a>
         <a href="#revise" class="fc-chip">櫃體改版</a>
         <a href="#rd" class="fc-chip">商品研發產生</a>
@@ -709,6 +713,215 @@
           <button type="button" id="rd-history-more-btn" class="fc-btn secondary">載入更多歷史方案</button>
         </div>
       </article>
+    </section>
+
+    <section class="fc-section" id="shop-packet" aria-labelledby="h-shop-packet">
+      <div class="fc-sec-head">
+        <div>
+          <h2 id="h-shop-packet">施工包候選（唯讀重算）</h2>
+          <p class="fc-sub">用已存櫃體規格與零件表重算鑽孔、裁切、五金相容與逐片封邊。不寫回排櫃紀錄、不新建報價，機台控制維持關閉。<code>GET /api/pages/factory/runs/{run_id}/shop-packet</code></p>
+        </div>
+      </div>
+      <article class="fc-card">
+        <div class="fc-card-top">
+          <h3>讀取施工包</h3>
+          <code>GET /api/pages/factory/runs/{run_id}/shop-packet</code>
+        </div>
+        <p class="fc-note">孔清單超過 200 筆時只顯示前 200 筆，並標示總數。相容性錯誤與封鎖狀態不會顯示成可送機。</p>
+        <div id="sh-runs-wrap" class="fc-table-wrap" hidden>
+          <table class="fc-table compact">
+            <thead>
+              <tr>
+                <th>排櫃編號</th>
+                <th>牆面</th>
+                <th>櫃數</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody id="sh-runs-tbody"></tbody>
+          </table>
+        </div>
+        <p id="sh-runs-empty" class="fc-state">尚無排櫃紀錄，或清單載入中。</p>
+        <form id="fc-shop-form" class="fc-form" novalidate>
+          <label>排櫃編號 runId
+            <input type="text" id="sh-run-id" spellcheck="false" autocomplete="off" required>
+          </label>
+          <div class="fc-actions">
+            <button type="button" id="sh-prepare-btn" class="fc-btn primary">讀取施工包…</button>
+          </div>
+        </form>
+        <div id="sh-status" class="fc-alert" hidden aria-live="polite"></div>
+        <div id="sh-summary" class="fc-kv-grid" hidden></div>
+        <div class="fc-table-wrap" id="sh-issues-wrap" hidden>
+          <table class="fc-table compact">
+            <thead>
+              <tr>
+                <th>櫃體</th>
+                <th>代碼</th>
+                <th>嚴重度</th>
+                <th>說明</th>
+              </tr>
+            </thead>
+            <tbody id="sh-issues-tbody"></tbody>
+          </table>
+        </div>
+        <p id="sh-holes-note" class="fc-note" hidden></p>
+        <div class="fc-table-wrap" id="sh-edges-wrap" hidden>
+          <table class="fc-table compact">
+            <thead>
+              <tr>
+                <th>零件</th>
+                <th>角色</th>
+                <th>單片封邊 (mm)</th>
+                <th>數量</th>
+                <th>合計 (mm)</th>
+              </tr>
+            </thead>
+            <tbody id="sh-edges-tbody"></tbody>
+          </table>
+        </div>
+        <pre id="sh-result" class="fc-result" hidden></pre>
+      </article>
+      <dialog id="sh-confirm" class="fc-dialog" aria-labelledby="sh-confirm-title">
+        <form method="dialog">
+          <h3 id="sh-confirm-title">確認讀取施工包</h3>
+          <p id="sh-confirm-msg"></p>
+          <div class="fc-confirm-btns">
+            <button type="button" id="sh-confirm-no" class="fc-btn secondary" value="cancel">取消</button>
+            <button type="submit" id="sh-confirm-yes" class="fc-btn primary" value="ok">確認讀取</button>
+          </div>
+        </form>
+      </dialog>
+    </section>
+
+    <section class="fc-section" id="keep-outs" aria-labelledby="h-keep-outs">
+      <div class="fc-sec-head">
+        <div>
+          <h2 id="h-keep-outs">門窗柱禁區乾跑</h2>
+          <p class="fc-sub">送出門、窗、柱、樑、插座與保留禁區，只求解是否與櫃位重疊。不建立空間、不產生報價。<code>POST /api/pages/factory/constraints</code></p>
+        </div>
+      </div>
+      <article class="fc-card">
+        <div class="fc-card-top">
+          <h3>禁區乾跑</h3>
+          <code>POST /api/pages/factory/constraints</code>
+        </div>
+        <p class="fc-note">與門窗柱重疊的候選會標成禁區重疊，不會顯示成可放置。負數、非有限數與未知牆名會被拒絕。</p>
+        <form id="fc-constraints-form" class="fc-form" novalidate>
+          <div class="fc-row-3">
+            <label>房間寬度 (mm)
+              <input type="number" id="ct-width" value="3600" step="any">
+            </label>
+            <label>房間深度 (mm)
+              <input type="number" id="ct-depth" value="3000" step="any">
+            </label>
+            <label>房間高度 (mm)
+              <input type="number" id="ct-height" value="2600" step="any">
+            </label>
+          </div>
+          <label>排櫃目標牆面
+            <select id="ct-wall">
+              <option value="N">北牆 (N)</option>
+              <option value="E">東牆 (E)</option>
+              <option value="S">南牆 (S)</option>
+              <option value="W">西牆 (W)</option>
+            </select>
+          </label>
+          <div class="fc-row-3">
+            <label>門寬 (mm)
+              <input type="number" id="ct-door-w" value="900" step="any">
+            </label>
+            <label>門高 (mm)
+              <input type="number" id="ct-door-h" value="2100" step="any">
+            </label>
+            <label>門起點 (mm)
+              <input type="number" id="ct-door-x" value="200" step="any">
+            </label>
+          </div>
+          <div class="fc-row-3">
+            <label>窗寬 (mm)
+              <input type="number" id="ct-win-w" value="1200" step="any">
+            </label>
+            <label>窗高 (mm)
+              <input type="number" id="ct-win-h" value="1200" step="any">
+            </label>
+            <label>窗檯 / 窗起點 (mm)
+              <input type="number" id="ct-win-sill" value="900" step="any">
+              <input type="number" id="ct-win-x" value="1400" step="any" aria-label="窗起點">
+            </label>
+          </div>
+          <div class="fc-row-3">
+            <label>柱寬 (mm)
+              <input type="number" id="ct-col-w" value="200" step="any">
+            </label>
+            <label>柱深 (mm)
+              <input type="number" id="ct-col-d" value="200" step="any">
+            </label>
+            <label>柱起點 (mm)
+              <input type="number" id="ct-col-x" value="0" step="any">
+            </label>
+          </div>
+          <div class="fc-row-3">
+            <label>樑寬 (mm)
+              <input type="number" id="ct-beam-w" value="400" step="any">
+            </label>
+            <label>樑起點 (mm)
+              <input type="number" id="ct-beam-x" value="1800" step="any">
+            </label>
+            <label>樑底高 (mm)
+              <input type="number" id="ct-beam-z" value="2300" step="any">
+            </label>
+          </div>
+          <div class="fc-row-3">
+            <label>插座寬 (mm)
+              <input type="number" id="ct-out-w" value="80" step="any">
+            </label>
+            <label>插座起點 (mm)
+              <input type="number" id="ct-out-x" value="2200" step="any">
+            </label>
+            <label>插座下緣 / 上緣 (mm)
+              <input type="number" id="ct-out-z0" value="300" step="any" aria-label="插座下緣">
+              <input type="number" id="ct-out-z1" value="400" step="any" aria-label="插座上緣">
+            </label>
+          </div>
+          <div class="fc-row-2">
+            <label>保留禁區起點 (mm)
+              <input type="number" id="ct-ko-start" value="3000" step="any">
+            </label>
+            <label>保留禁區終點 (mm)
+              <input type="number" id="ct-ko-end" value="3200" step="any">
+            </label>
+          </div>
+          <div class="fc-actions">
+            <button type="button" id="ct-prepare-btn" class="fc-btn primary">乾跑禁區…</button>
+          </div>
+        </form>
+        <div id="ct-status" class="fc-alert" hidden aria-live="polite"></div>
+        <div class="fc-table-wrap" id="ct-candidates-wrap" hidden>
+          <table class="fc-table compact">
+            <thead>
+              <tr>
+                <th>候選</th>
+                <th>櫃數</th>
+                <th>放置</th>
+                <th>違規</th>
+              </tr>
+            </thead>
+            <tbody id="ct-candidates-tbody"></tbody>
+          </table>
+        </div>
+        <pre id="ct-result" class="fc-result" hidden></pre>
+      </article>
+      <dialog id="ct-confirm" class="fc-dialog" aria-labelledby="ct-confirm-title">
+        <form method="dialog">
+          <h3 id="ct-confirm-title">確認禁區乾跑</h3>
+          <p id="ct-confirm-msg"></p>
+          <div class="fc-confirm-btns">
+            <button type="button" id="ct-confirm-no" class="fc-btn secondary" value="cancel">取消</button>
+            <button type="submit" id="ct-confirm-yes" class="fc-btn primary" value="ok">確認乾跑</button>
+          </div>
+        </form>
+      </dialog>
     </section>
   </main>
 </body>
