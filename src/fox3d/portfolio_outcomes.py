@@ -23,7 +23,9 @@ from fox3d.rdloop import (
     DemandRegistryV2,
     evidence_weighted_rank,
     experiment_lineage,
+    finite_margin,
     import_outcomes,
+    rank_margin,
     substitution_candidates,
 )
 from fox3d.release import safe_tenant_filename
@@ -152,6 +154,7 @@ def _check_json_rows(text: str) -> str:
     for row in parsed:
         if not isinstance(row, dict):
             raise _reject_format()
+    _require_margins(parsed)
     return json.dumps(parsed, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
@@ -173,6 +176,11 @@ def _check_csv_rows(text: str) -> str:
             raise _reject_format()
     if len(data) > MAX_OUTCOME_ROWS:
         raise OutcomeRejected(422, "列數超過上限")
+    try:
+        records = list(csv.DictReader(io.StringIO(text)))
+    except csv.Error as exc:
+        raise _reject_format() from exc
+    _require_margins(records)
     return text
 
 
@@ -230,7 +238,7 @@ def _from_mapping(body: dict[str, Any], *, header_tenant: str) -> ParsedOutcome:
     release_id = _optional_id(body.get("releaseId"), "releaseId")
     recipe_id = _optional_id(body.get("recipeId"), "recipeId")
     fmt = body.get("format")
-    if fmt is not None and fmt not in {"json", "csv"}:
+    if fmt is not None and (not isinstance(fmt, str) or fmt not in {"json", "csv"}):
         raise OutcomeRejected(422, "format 只允許 json 或 csv")
     has_items = "items" in body
     has_text = "text" in body
@@ -360,11 +368,127 @@ def _metrics(rec: dict[str, Any]) -> dict[str, float]:
     }
 
 
+def _version_token(value: Any) -> tuple[str, str] | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    number: float
+    if isinstance(value, str):
+        text = value.strip()
+        if not text:
+            return None
+        try:
+            number = float(text)
+        except ValueError:
+            return ("s", text)
+    elif isinstance(value, int | float):
+        number = float(value)
+    else:
+        return None
+    if not math.isfinite(number):
+        return None
+    if number.is_integer():
+        return ("n", str(int(number)))
+    return ("n", format(number, ".12g"))
+
+
+def _text_token(value: Any) -> tuple[str, str] | None:
+    if not isinstance(value, str):
+        return None
+    text = value.strip()
+    if not text:
+        return None
+    return ("s", text)
+
+
+def _candidate_version(rec: dict[str, Any]) -> Any:
+    spec_raw = rec.get("spec")
+    spec: dict[str, Any] = spec_raw if isinstance(spec_raw, dict) else {}
+    for value in (rec.get("productVersion"), spec.get("productVersion"), spec.get("revision")):
+        if value is None or value == "":
+            continue
+        if _version_token(value) is None:
+            continue
+        return value
+    return None
+
+
+def _candidate_text(rec: dict[str, Any], *keys: str) -> str | None:
+    for key in keys:
+        token = _text_token(rec.get(key))
+        if token is not None:
+            return token[1]
+    return None
+
+
+_Lineage = tuple[tuple[str, str] | None, tuple[str, str] | None, tuple[str, str] | None, tuple[str, str] | None]
+
+
+def _candidate_lineage(candidate: dict[str, Any]) -> _Lineage:
+    return (
+        _version_token(candidate.get("productVersion")),
+        _text_token(candidate.get("releaseId")),
+        _text_token(candidate.get("recipeId")),
+        _text_token(candidate.get("window")),
+    )
+
+
+def _outcome_lineage(row: dict[str, Any]) -> _Lineage:
+    lineage_raw = row.get("lineage")
+    lineage: dict[str, Any] = lineage_raw if isinstance(lineage_raw, dict) else {}
+    version = lineage.get("productVersion")
+    if version is None or version == "":
+        version = row.get("productVersion")
+    release = lineage.get("publicationRelease")
+    if _text_token(release) is None:
+        release = row.get("releaseId")
+    recipe = lineage.get("recipeId")
+    window = lineage.get("outcomeWindow")
+    if window is None or window == "":
+        window = row.get("timeWindow")
+    if window is None or window == "":
+        window = row.get("window")
+    return (_version_token(version), _text_token(release), _text_token(recipe), _text_token(window))
+
+
+def _lineage_fits(candidate: _Lineage, outcome: _Lineage) -> bool:
+    return all(wanted is None or wanted == found for wanted, found in zip(candidate, outcome, strict=True))
+
+
+def _compatible_market_rows(candidate: dict[str, Any], outcomes: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Return one real outcome whose lineage fits the candidate.
+
+    Dimensions the candidate specifies (productVersion, release, recipe, window) must
+    match. Several lineages or margins for one SKU are a conflict and are not mixed,
+    in either import order.
+    """
+    sku = str(candidate.get("productId") or candidate.get("skuId") or "")
+    if not sku:
+        return []
+    wanted = _candidate_lineage(candidate)
+    usable: list[dict[str, Any]] = []
+    margins: list[float] = []
+    for row in outcomes:
+        if not isinstance(row, dict) or not row.get("realMarketData"):
+            continue
+        if str(row.get("skuId")) != sku:
+            continue
+        margin = rank_margin(row.get("margin"))
+        if margin is None or not _lineage_fits(wanted, _outcome_lineage(row)):
+            continue
+        usable.append(row)
+        margins.append(margin)
+    if not usable:
+        return []
+    if len({_outcome_lineage(row) for row in usable}) != 1 or len(set(margins)) != 1:
+        return []
+    return [usable[0]]
+
+
 def map_candidate(rec: dict[str, Any]) -> dict[str, Any]:
     metrics = _metrics(rec)
     product_id = rec.get("productId") if rec.get("productId") is not None else rec.get("skuId")
     sku = "" if product_id is None else str(product_id)
-    return {
+    mapped: dict[str, Any] = {
         "candidateId": rec.get("candidateId"),
         "productId": product_id,
         "skuId": sku,
@@ -373,6 +497,19 @@ def map_candidate(rec: dict[str, Any]) -> dict[str, Any]:
         "trueScrap": metrics["trueScrap"],
         "estimatedMargin": metrics["estimatedMargin"],
     }
+    version = _candidate_version(rec)
+    if version is not None:
+        mapped["productVersion"] = version
+    release = _candidate_text(rec, "releaseId", "publicationRelease")
+    if release is not None:
+        mapped["releaseId"] = release
+    recipe = _candidate_text(rec, "recipeId")
+    if recipe is not None:
+        mapped["recipeId"] = recipe
+    window = _candidate_text(rec, "window", "timeWindow", "outcomeWindow")
+    if window is not None:
+        mapped["window"] = window
+    return mapped
 
 
 def _attach_lineage(
@@ -400,6 +537,17 @@ def _attach_lineage(
         )
         row["market"] = "MARKET_UNVERIFIED"
         row["demandReal"] = False
+
+
+def _require_margins(rows: list[Any]) -> None:
+    for row in rows:
+        if not isinstance(row, dict) or "margin" not in row:
+            continue
+        value = row.get("margin")
+        if value is None:
+            continue
+        if finite_margin(value) is None:
+            raise OutcomeRejected(422, "margin 須為有限數字")
 
 
 def _require_thickness(value: Any) -> float:
@@ -498,6 +646,7 @@ class PortfolioOutcomeBook:
                 rows = import_outcomes(parsed.text, fmt=parsed.fmt, source=parsed.source)
             except ValueError as exc:
                 raise _reject_format() from exc
+            _require_margins(rows)
             if len(rows) > MAX_OUTCOME_ROWS:
                 raise OutcomeRejected(422, "列數超過上限")
             _attach_lineage(
@@ -589,14 +738,22 @@ class PortfolioOutcomeBook:
             candidates.append(map_candidate(rec))
         with self._lock(tenant_id):
             store = self._load(tenant_id)
-            ranked = evidence_weighted_rank(candidates, self._flat_outcomes(store, tenant_id))
+            outcomes = self._flat_outcomes(store, tenant_id)
+            ranked_rows: list[dict[str, Any]] = []
+            for candidate in candidates:
+                result = evidence_weighted_rank([candidate], _compatible_market_rows(candidate, outcomes))
+                for row in result.get("ranked") or []:
+                    if isinstance(row, dict):
+                        ranked_rows.append(row)
+            ranked_rows.sort(key=lambda row: (-(row.get("rankScore") or 0), str(row.get("kind") or "")))
+            market_used = any(row.get("rankSource") == "ENGINEERING+MARKET" for row in ranked_rows)
             view = demand_view()
             record: dict[str, Any] = {
                 "rankingId": new_id(),
                 "tenantId": tenant_id,
                 "portfolioId": portfolio_id,
-                "ranked": ranked.get("ranked") or [],
-                "marketUsed": bool(ranked.get("marketUsed")),
+                "ranked": ranked_rows,
+                "marketUsed": market_used,
                 "createdAt": utcnow().isoformat(),
                 **view,
             }

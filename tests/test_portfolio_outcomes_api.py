@@ -374,3 +374,378 @@ def test_substitutions_keep_guard_flags_and_do_not_purchase(platform: Platform) 
     assert len(platform.pilot.receiving.receipts) == receipts_before
     assert client.post(f"{BASE}/substitutions", headers=H, json={"thickness": "nope"}).status_code == 422
     assert client.post(f"{BASE}/substitutions", headers=H, json={"tenantId": OTHER, "thickness": 18}).status_code == 403
+
+
+def _portfolio(client: TestClient, headers: dict[str, str]) -> str:
+    created = client.post("/api/portfolio/intents", headers=headers, json={"segment": "STUDENT"})
+    assert created.status_code == 200, created.text
+    portfolio_id = created.json()["portfolioId"]
+    assert isinstance(portfolio_id, str)
+    return portfolio_id
+
+
+def _scored(candidate_id: str, tenant: str, portfolio_id: str, sku: str, **extra: Any) -> dict[str, Any]:
+    return _candidate(
+        candidate_id,
+        tenant,
+        portfolio_id,
+        productId=sku,
+        dfm={"utilization": 0.6, "trueWasteRatio": 0.1},
+        **extra,
+    )
+
+
+def _rank(client: TestClient, headers: dict[str, str], portfolio_id: str) -> dict[str, Any]:
+    ranked = client.post(f"{BASE}/rankings", headers=headers, json={"portfolioId": portfolio_id})
+    assert ranked.status_code == 200, ranked.text
+    assert "Traceback" not in ranked.text
+    body = ranked.json()
+    assert body["market"] == "MARKET_UNVERIFIED"
+    assert body["demandReal"] is False
+    return body
+
+
+def _one(body: dict[str, Any], sku: str, version: Any = None) -> dict[str, Any]:
+    rows = [
+        row
+        for row in body["ranked"]
+        if row.get("productId") == sku and (version is None or row.get("productVersion") == version)
+    ]
+    assert len(rows) == 1, body["ranked"]
+    return rows[0]
+
+
+def test_import_rejects_nonfinite_margin_and_rank_ignores_stored_junk(platform: Platform) -> None:
+    client = _client(platform)
+    bad_values: list[Any] = ["bad", "nan", "inf", "-Infinity", True, [], {}, "", "1e309"]
+    for index, value in enumerate(bad_values):
+        rejected = _post_outcome(
+            client,
+            f"bad-{index}",
+            source="IMPORTED",
+            text=json.dumps([{"skuId": "sku-1", "margin": value}]),
+        )
+        assert rejected.status_code == 422, rejected.text
+        assert rejected.json()["detail"] == "margin 須為有限數字"
+        assert "Traceback" not in rejected.text
+        assert str(platform.root) not in rejected.text
+    items = _outcome("bad-items", source="IMPORTED")
+    items.pop("text")
+    items["items"] = [{"skuId": "sku-1", "margin": "bad"}]
+    item_rejected = client.post(f"{BASE}/outcomes", headers=H, json=items)
+    assert item_rejected.status_code == 422
+    assert item_rejected.json()["detail"] == "margin 須為有限數字"
+    for name, content in (
+        ("bad-csv", "skuId,margin\nsku-1,bad\n"),
+        ("nan-csv", "skuId,margin\nsku-1,nan\n"),
+        ("blank-csv", "skuId,margin\nsku-1,\n"),
+        ("mixed-csv", "skuId,margin\nsku-ok,0.2\nsku-bad,nope\n"),
+    ):
+        csv_rejected = client.post(
+            f"{BASE}/outcomes",
+            headers={**H, "Content-Type": "text/csv"},
+            params={"idempotencyKey": name, "source": "IMPORTED", "window": "week"},
+            content=content,
+        )
+        assert csv_rejected.status_code == 422, csv_rejected.text
+        assert csv_rejected.json()["detail"] == "margin 須為有限數字"
+        assert "Traceback" not in csv_rejected.text
+    overflow = _post_outcome(client, "overflow", source="IMPORTED", text='[{"skuId":"sku-1","margin":1e309}]')
+    assert overflow.status_code == 422, overflow.text
+    assert overflow.json()["detail"] == "margin 須為有限數字"
+    assert client.get(f"{BASE}/outcomes", headers=H).json()["total"] == 0
+
+    reused = _post_outcome(client, "bad-0", source="IMPORTED", text='[{"skuId":"sku-1","margin":0.4}]')
+    assert reused.status_code == 200, reused.text
+    negative = _post_outcome(client, "negative", source="IMPORTED", text='[{"skuId":"sku-neg","margin":-0.2}]')
+    assert negative.status_code == 200, negative.text
+    zero = _post_outcome(client, "zero", source="IMPORTED", text='[{"skuId":"sku-zero","margin":0}]')
+    assert zero.status_code == 200, zero.text
+    spaced = _post_outcome(client, "spaced", source="IMPORTED", text='[{"skuId":"sku-space","margin":" 0.4 "}]')
+    assert spaced.status_code == 200, spaced.text
+    null_margin = _post_outcome(client, "null-margin", source="IMPORTED", text='[{"skuId":"sku-null","margin":null}]')
+    assert null_margin.status_code == 200, null_margin.text
+
+    portfolio_id = _portfolio(client, H)
+    platform.portfolio.candidates["c-good"] = _scored(
+        "c-good", TENANT, portfolio_id, "sku-1", kind="OPEN_SHELF", productVersion=1
+    )
+    platform.portfolio.candidates["c-zero"] = _scored(
+        "c-zero", TENANT, portfolio_id, "sku-zero", kind="DESK", productVersion=1
+    )
+    platform.portfolio.candidates["c-null"] = _scored(
+        "c-null", TENANT, portfolio_id, "sku-null", kind="BENCH", productVersion=1
+    )
+    blended = _rank(client, H, portfolio_id)
+    good = _one(blended, "sku-1", 1)
+    assert blended["marketUsed"] is True
+    assert good["rankSource"] == "ENGINEERING+MARKET"
+    assert good["rankScore"] == pytest.approx(0.45)
+    assert _one(blended, "sku-zero", 1)["rankScore"] == pytest.approx(0.25)
+    assert _one(blended, "sku-zero", 1)["rankSource"] == "ENGINEERING+MARKET"
+    assert _one(blended, "sku-null", 1)["rankScore"] == pytest.approx(0.25)
+    assert _one(blended, "sku-null", 1)["rankSource"] == "ENGINEERING+MARKET"
+
+    folder = platform.root / "portfolio_outcomes" / safe_tenant_filename(TENANT) / "outcomes.json"
+    stored = json.loads(folder.read_text(encoding="utf-8"))
+    target = next(row for row in stored["outcomes"] if row["idempotencyKey"] == "bad-0")
+    for junk in ("bad", {"nested": True}):
+        target["rows"][0]["margin"] = junk
+        folder.write_text(json.dumps(stored), encoding="utf-8")
+        defended = _rank(client, H, portfolio_id)
+        row = _one(defended, "sku-1", 1)
+        assert row["rankSource"] == "ENGINEERING_MATERIAL_ONLY"
+        assert row["rankScore"] == pytest.approx(0.5)
+        assert "sku-1" not in {item["productId"] for item in defended["ranked"] if item["rankSource"] == "ENGINEERING+MARKET"}
+    assert client.get(f"{BASE}/outcomes", headers=H).json()["total"] == 5
+
+
+def test_import_rejects_unhashable_format(platform: Platform) -> None:
+    client = _client(platform)
+    for index, fmt in enumerate(([], {}, {"kind": "json"}, ["json"])):
+        payload = _outcome(f"fmt-{index}")
+        payload["format"] = fmt
+        rejected = client.post(f"{BASE}/outcomes", headers=H, json=payload)
+        assert rejected.status_code == 422, rejected.text
+        assert rejected.json()["detail"] == "format 只允許 json 或 csv"
+        assert "Traceback" not in rejected.text
+        assert str(platform.root) not in rejected.text
+    assert client.get(f"{BASE}/outcomes", headers=H).json()["total"] == 0
+    accepted = _post_outcome(client, "fmt-ok")
+    assert accepted.status_code == 200, accepted.text
+
+
+def test_rank_market_used_requires_a_matching_candidate(platform: Platform) -> None:
+    client = _client(platform)
+    imported = _post_outcome(client, "market-sku", source="IMPORTED", text='[{"skuId":"sku-market","margin":0.4}]')
+    assert imported.status_code == 200, imported.text
+    empty = client.post(f"{BASE}/rankings", headers=H, json={})
+    assert empty.status_code == 200, empty.text
+    assert empty.json()["ranked"] == []
+    assert empty.json()["marketUsed"] is False
+    assert empty.json()["market"] == "MARKET_UNVERIFIED"
+    assert empty.json()["demandReal"] is False
+    assert "Traceback" not in empty.text
+
+    portfolio_id = _portfolio(client, H)
+    platform.portfolio.candidates["c-other"] = _scored("c-other", TENANT, portfolio_id, "sku-other", kind="OPEN_SHELF")
+    unmatched = _rank(client, H, portfolio_id)
+    assert unmatched["marketUsed"] is False
+    other = _one(unmatched, "sku-other")
+    assert other["rankSource"] == "ENGINEERING_MATERIAL_ONLY"
+    assert other["rankScore"] == pytest.approx(0.5)
+
+    other_portfolio = _portfolio(client, H_B)
+    platform.portfolio.candidates["c-foreign"] = _scored("c-foreign", OTHER, other_portfolio, "sku-market", kind="OPEN_SHELF", productVersion=1)
+    hidden = _rank(client, H_B, other_portfolio)
+    assert hidden["marketUsed"] is False
+    assert _one(hidden, "sku-market", 1)["rankScore"] == pytest.approx(0.5)
+    assert client.get(f"{BASE}/rankings/{unmatched['rankingId']}", headers=H_B).status_code == 404
+
+
+def test_rank_lineage_does_not_mix_versions_or_follow_import_order(platform: Platform) -> None:
+    client = _client(platform)
+    orders = (
+        (H, "a", ((2, 0.9), (1, 0.2))),
+        (H_B, "b", ((1, 0.2), (2, 0.9))),
+    )
+    for headers, prefix, batches in orders:
+        portfolio_id = _portfolio(client, headers)
+        tenant = headers["X-Tenant-Id"]
+        platform.portfolio.candidates[f"{prefix}-v1"] = _scored(
+            f"{prefix}-v1", tenant, portfolio_id, "sku-order", kind="OPEN_SHELF", productVersion=1
+        )
+        platform.portfolio.candidates[f"{prefix}-v2"] = _scored(
+            f"{prefix}-v2", tenant, portfolio_id, "sku-order", kind="DESK", productVersion=2
+        )
+        platform.portfolio.candidates[f"{prefix}-open"] = _scored(
+            f"{prefix}-open", tenant, portfolio_id, "sku-order", kind="BENCH"
+        )
+        for version, margin in batches:
+            imported = _post_outcome(
+                client,
+                f"{prefix}-{version}",
+                headers=headers,
+                source="IMPORTED",
+                productVersion=version,
+                text=json.dumps([{"skuId": "sku-order", "margin": margin, "productVersion": version}]),
+            )
+            assert imported.status_code == 200, imported.text
+        ranked = _rank(client, headers, portfolio_id)
+        assert ranked["marketUsed"] is True
+        assert _one(ranked, "sku-order", 1)["rankScore"] == pytest.approx(0.35)
+        assert _one(ranked, "sku-order", 2)["rankScore"] == pytest.approx(0.7)
+        assert _one(ranked, "sku-order", 1)["rankSource"] == "ENGINEERING+MARKET"
+        assert _one(ranked, "sku-order", 2)["rankSource"] == "ENGINEERING+MARKET"
+        untouched = next(row for row in ranked["ranked"] if row["kind"] == "BENCH")
+        assert "productVersion" not in untouched
+        assert untouched["rankSource"] == "ENGINEERING_MATERIAL_ONLY"
+        assert untouched["rankScore"] == pytest.approx(0.5)
+
+    missing_id = _portfolio(client, H)
+    platform.portfolio.candidates["only-v1"] = _scored("only-v1", TENANT, missing_id, "sku-missing", kind="OPEN_SHELF", productVersion=1)
+    only_v2 = _post_outcome(
+        client,
+        "only-v2",
+        source="IMPORTED",
+        productVersion=2,
+        text='[{"skuId":"sku-missing","margin":0.9,"productVersion":2}]',
+    )
+    assert only_v2.status_code == 200, only_v2.text
+    missing = _rank(client, H, missing_id)
+    assert missing["marketUsed"] is False
+    assert _one(missing, "sku-missing", 1)["rankScore"] == pytest.approx(0.5)
+    assert _one(missing, "sku-missing", 1)["rankSource"] == "ENGINEERING_MATERIAL_ONLY"
+
+    same_margin = _portfolio(client, H)
+    platform.portfolio.candidates["same"] = _scored("same", TENANT, same_margin, "sku-same", kind="OPEN_SHELF")
+    for version in (1, 2):
+        assert _post_outcome(
+            client,
+            f"same-{version}",
+            source="IMPORTED",
+            productVersion=version,
+            text=json.dumps([{"skuId": "sku-same", "margin": 0.4, "productVersion": version}]),
+        ).status_code == 200
+    tied = _rank(client, H, same_margin)
+    assert tied["marketUsed"] is False
+    assert _one(tied, "sku-same")["rankScore"] == pytest.approx(0.5)
+
+    conflict_id = _portfolio(client, H)
+    platform.portfolio.candidates["conflict"] = _scored(
+        "conflict", TENANT, conflict_id, "sku-conflict", kind="OPEN_SHELF", productVersion=1, releaseId="rel-1", recipeId="recipe-1", window="week"
+    )
+    for key, margin in (("conflict-a", 0.2), ("conflict-b", 0.4)):
+        assert _post_outcome(
+            client,
+            key,
+            source="IMPORTED",
+            productVersion=1,
+            releaseId="rel-1",
+            recipeId="recipe-1",
+            window="week",
+            text=json.dumps([{"skuId": "sku-conflict", "margin": margin}]),
+        ).status_code == 200
+    conflicted = _rank(client, H, conflict_id)
+    assert conflicted["marketUsed"] is False
+    assert _one(conflicted, "sku-conflict", 1)["rankScore"] == pytest.approx(0.5)
+
+    dup_id = _portfolio(client, H)
+    platform.portfolio.candidates["dup"] = _scored("dup", TENANT, dup_id, "sku-dup", kind="OPEN_SHELF", productVersion=1)
+    for key in ("dup-a", "dup-b"):
+        assert _post_outcome(
+            client,
+            key,
+            source="IMPORTED",
+            productVersion=1,
+            text=json.dumps([{"skuId": "sku-dup", "margin": 0.4}]),
+        ).status_code == 200
+    duplicated = _rank(client, H, dup_id)
+    assert duplicated["marketUsed"] is True
+    assert _one(duplicated, "sku-dup", 1)["rankScore"] == pytest.approx(0.45)
+
+    spec_id = _portfolio(client, H)
+    platform.portfolio.candidates["from-spec"] = _scored(
+        "from-spec", TENANT, spec_id, "sku-spec", kind="DESK", spec={"revision": 2}
+    )
+    platform.portfolio.candidates["explicit"] = _scored(
+        "explicit",
+        TENANT,
+        spec_id,
+        "sku-explicit",
+        kind="OPEN_SHELF",
+        productVersion=5,
+        spec={"revision": 2},
+    )
+    for sku, version, margin in (("sku-spec", 1, 0.9), ("sku-spec", 2, 0.2), ("sku-explicit", 2, 0.1), ("sku-explicit", 5, 0.4)):
+        assert _post_outcome(
+            client,
+            f"spec-{sku}-{version}",
+            source="IMPORTED",
+            productVersion=version,
+            text=json.dumps([{"skuId": sku, "margin": margin, "productVersion": version}]),
+        ).status_code == 200
+    spec_ranked = _rank(client, H, spec_id)
+    assert _one(spec_ranked, "sku-spec", 2)["rankScore"] == pytest.approx(0.35)
+    assert _one(spec_ranked, "sku-explicit", 5)["rankScore"] == pytest.approx(0.45)
+    assert _one(spec_ranked, "sku-explicit", 5)["productVersion"] == 5
+
+    lineage_id = _portfolio(client, H)
+    platform.portfolio.candidates["pinned"] = _scored(
+        "pinned",
+        TENANT,
+        lineage_id,
+        "sku-line",
+        kind="OPEN_SHELF",
+        productVersion=1,
+        releaseId="rel-1",
+        recipeId="recipe-1",
+        window="week",
+    )
+    platform.portfolio.candidates["version-only"] = _scored(
+        "version-only", TENANT, lineage_id, "sku-line", kind="DESK", productVersion=1
+    )
+    imports = (
+        ("line-week", 0.2, "rel-1", "recipe-1", "week"),
+        ("line-recipe", 0.7, "rel-1", "recipe-2", "week"),
+        ("line-month", 0.8, "rel-1", "recipe-1", "month"),
+        ("line-release", 0.6, "rel-2", "recipe-1", "week"),
+    )
+    for key, margin, release, recipe, window in imports:
+        assert _post_outcome(
+            client,
+            key,
+            source="IMPORTED",
+            productVersion=1,
+            releaseId=release,
+            recipeId=recipe,
+            window=window,
+            text=json.dumps([{"skuId": "sku-line", "margin": margin}]),
+        ).status_code == 200
+    lined = _rank(client, H, lineage_id)
+    assert lined["marketUsed"] is True
+    pinned = next(row for row in lined["ranked"] if row["candidateId"] == "pinned")
+    version_only = next(row for row in lined["ranked"] if row["candidateId"] == "version-only")
+    assert pinned["rankScore"] == pytest.approx(0.35)
+    assert pinned["rankSource"] == "ENGINEERING+MARKET"
+    assert pinned["window"] == "week"
+    assert pinned["releaseId"] == "rel-1"
+    assert pinned["recipeId"] == "recipe-1"
+    assert version_only["rankSource"] == "ENGINEERING_MATERIAL_ONLY"
+    assert version_only["rankScore"] == pytest.approx(0.5)
+
+    row_id = _portfolio(client, H)
+    platform.portfolio.candidates["row-v1"] = _scored("row-v1", TENANT, row_id, "sku-row", kind="OPEN_SHELF", productVersion=1)
+    platform.portfolio.candidates["row-v2"] = _scored("row-v2", TENANT, row_id, "sku-row", kind="DESK", productVersion=2)
+    assert _post_outcome(
+        client,
+        "row-version",
+        source="IMPORTED",
+        productVersion=1,
+        text='[{"skuId":"sku-row","margin":0.4,"productVersion":2}]',
+    ).status_code == 200
+    row_ranked = _rank(client, H, row_id)
+    assert _one(row_ranked, "sku-row", 1)["rankScore"] == pytest.approx(0.5)
+    assert _one(row_ranked, "sku-row", 2)["rankScore"] == pytest.approx(0.45)
+
+    csv_id = _portfolio(client, H)
+    platform.portfolio.candidates["csv-3"] = _scored("csv-3", TENANT, csv_id, "sku-csv", kind="OPEN_SHELF", productVersion=3)
+    platform.portfolio.candidates["csv-4"] = _scored("csv-4", TENANT, csv_id, "sku-csv", kind="DESK", productVersion=4)
+    csv_ok = client.post(
+        f"{BASE}/outcomes",
+        headers={**H, "Content-Type": "text/csv"},
+        params={
+            "idempotencyKey": "csv-line",
+            "source": "IMPORTED",
+            "window": "week",
+            "productVersion": "3",
+            "releaseId": "rel-csv",
+            "recipeId": "recipe-csv",
+        },
+        content="skuId,margin\nsku-csv,0.4\n",
+    )
+    assert csv_ok.status_code == 200, csv_ok.text
+    csv_ranked = _rank(client, H, csv_id)
+    assert _one(csv_ranked, "sku-csv", 3)["rankScore"] == pytest.approx(0.45)
+    assert _one(csv_ranked, "sku-csv", 4)["rankScore"] == pytest.approx(0.5)
+    assert csv_ranked["marketUsed"] is True
