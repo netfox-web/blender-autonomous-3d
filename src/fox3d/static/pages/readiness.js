@@ -31,6 +31,7 @@
       return r.text().then(function (t) {
         var data;
         try { data = t ? JSON.parse(t) : {}; } catch (e) { data = { raw: t }; }
+        if (data === null) data = {};
         return { ok: r.ok, status: r.status, data: data };
       });
     });
@@ -75,20 +76,21 @@
       var td0 = document.createElement('td');
       td0.appendChild(document.createElement('code')).textContent = row.key;
       var td1 = document.createElement('td');
-      if (row.kind === 'bool') td1.appendChild(boolCell(row.value));
-      else if (row.label) {
+      if (row.label) {
         var tag = document.createElement('span');
         tag.className = 'rd-tag ' + labelTag(row.label);
         tag.textContent = row.label;
         td1.appendChild(tag);
-        if (row.ready === false) td1.appendChild(document.createTextNode(' '));
-        if (typeof row.ready === 'boolean') {
-          var sub = document.createElement('span');
-          sub.className = 'rd-tag ' + (row.ready ? 'yes' : 'no');
-          sub.textContent = row.ready ? '就緒' : '未就緒';
+        if (typeof row.ready === 'boolean' || row.kind === 'bool') td1.appendChild(document.createTextNode(' '));
+        if (typeof row.ready === 'boolean' || row.kind === 'bool') {
+          var value = row.kind === 'bool' ? row.value : row.ready;
+          var restricted = /^(MOCK|PARTIAL|BLOCKED|CONFIG)/i.test(String(row.label));
+          var sub = boolCell(value);
+          if (value && restricted) { sub.className = 'rd-tag no'; sub.textContent = 'ready=true（非實機／量產就緒）'; }
           td1.appendChild(sub);
         }
-      } else td1.textContent = String(row.value);
+      } else if (row.kind === 'bool' || typeof row.ready === 'boolean') td1.appendChild(boolCell(row.kind === 'bool' ? row.value : row.ready));
+      else td1.textContent = row.value == null ? '—' : String(row.value);
       var td2 = document.createElement('td');
       td2.textContent = row.note || '';
       tr.appendChild(td0);
@@ -126,15 +128,20 @@
     return rows;
   }
 
+  var overviewGen = 0, kpiGen = 0, physicalGen = 0, entityGen = 0, lifestyleGen = 0;
+  var reloadEntitiesAfterConfirm = false;
+
   function loadOverview() {
     var st = $('rd-overview-status');
     var wrap = $('rd-overview-table');
     var det = $('rd-overview-detail');
     if (!st) return;
+    var gen = ++overviewGen, pinned = tenant();
     st.textContent = '載入中…';
     if (wrap) { wrap.hidden = true; wrap.textContent = ''; }
     if (det) det.hidden = true;
-    api('GET', '/api/readiness').then(function (r) {
+    api('GET', '/api/readiness', undefined, pinned).then(function (r) {
+      if (gen !== overviewGen) return;
       if (!r.ok) {
         st.textContent = '載入失敗（HTTP ' + r.status + '）';
         return;
@@ -142,7 +149,7 @@
       var d = r.data;
       st.textContent = d.globalProductionReady
         ? '警告：globalProductionReady 為 true（請確認是否誤標）'
-        : '全域量產就緒：否 · 人工核准閘門：' + (d.humanApprovalGate ? '開啟' : '關閉');
+        : '全域量產就緒：' + (d.globalProductionReady === false ? '否' : '未知') + ' · 人工核准閘門：' + (d.humanApprovalGate === true ? '開啟' : d.humanApprovalGate === false ? '關閉' : '未知');
       if (wrap) {
         wrap.appendChild(buildTable(overviewRows(d)));
         wrap.hidden = false;
@@ -151,26 +158,28 @@
         det.textContent = 'liveMachineControl=' + d.liveMachineControl;
         det.hidden = false;
       }
-    }).catch(function (e) { st.textContent = '載入失敗：' + e; });
+    }).catch(function (e) { if (gen === overviewGen) st.textContent = '載入失敗：' + e; });
   }
 
   function loadKpi() {
     var st = $('rd-kpi-status');
     var wrap = $('rd-kpi-table');
     if (!st) return;
+    var gen = ++kpiGen, pinned = tenant();
     st.textContent = '載入中…';
     if (wrap) { wrap.hidden = true; wrap.textContent = ''; }
-    api('GET', '/api/kpi').then(function (r) {
+    api('GET', '/api/kpi', undefined, pinned).then(function (r) {
+      if (gen !== kpiGen) return;
       if (!r.ok) {
         st.textContent = '載入失敗（HTTP ' + r.status + '）';
         return;
       }
       var d = r.data;
-      st.textContent = 'liveMachineControl=' + d.liveMachineControl + ' · 核准過期筆數=' + (d.approvalStale || 0);
+      st.textContent = 'liveMachineControl=' + d.liveMachineControl + ' · 核准過期筆數=' + (d.approvalStale == null ? '—' : d.approvalStale);
       var rows = [
-        { key: 'availableRemnants', kind: 'bool', value: (d.availableRemnants || 0) > 0, note: '可用餘料：' + (d.availableRemnants || 0) },
-        { key: 'remnantReuseCount', kind: 'bool', value: false, note: '已耗用餘料：' + (d.remnantReuseCount || 0) },
-        { key: 'trueScrap', kind: 'bool', value: false, note: String(d.trueScrap || '') },
+        { key: 'availableRemnants', value: d.availableRemnants },
+        { key: 'remnantReuseCount', value: d.remnantReuseCount },
+        { key: 'trueScrap', value: d.trueScrap },
       ];
       var lbl = d.labels || {};
       Object.keys(lbl).forEach(function (cat) {
@@ -186,7 +195,7 @@
         wrap.appendChild(buildTable(rows));
         wrap.hidden = false;
       }
-    }).catch(function (e) { st.textContent = '載入失敗：' + e; });
+    }).catch(function (e) { if (gen === kpiGen) st.textContent = '載入失敗：' + e; });
   }
 
   function loadPhysicalEntities() {
@@ -194,14 +203,18 @@
     var inp = $('rd-phys-entity');
     var hint = $('rd-phys-entity-hint');
     if (!sel) return;
-    var curTenant = tenant();
+    var curTenant = tenant(), gen = ++entityGen;
+    sel.textContent = '';
+    if (hint) hint.textContent = '載入中…';
     Promise.all([
       api('GET', '/api/packaging/structures', undefined, curTenant).catch(function () { return { ok: false, data: {} }; }),
       api('GET', '/api/acrylic/products', undefined, curTenant).catch(function () { return { ok: false, data: {} }; }),
       api('GET', '/api/retail/fixtures', undefined, curTenant).catch(function () { return { ok: false, data: {} }; }),
       api('GET', '/api/kd/candidates', undefined, curTenant).catch(function () { return { ok: false, data: {} }; }),
     ]).then(function (res) {
-      if (tenant() !== curTenant || postBusy || activeConfirm) return;
+      if (gen !== entityGen || tenant() !== curTenant) return;
+      if (postBusy || activeConfirm) { reloadEntitiesAfterConfirm = true; return; }
+      var failed = res.some(function (r) { return !r.ok; });
       var entries = [];
       var pkgItems = (res[0] && res[0].ok && res[0].data && res[0].data.items) || [];
       pkgItems.forEach(function (it) {
@@ -249,7 +262,7 @@
         inp.removeAttribute('data-from-select');
       }
       if (hint) {
-        hint.textContent = entries.length
+        hint.textContent = failed ? '部分或全部實體載入失敗，請重新載入。' : entries.length
           ? '已載入此租戶 ' + entries.length + ' 筆商品，可由下拉選單選擇或直接輸入實體 ID。'
           : '目前租戶尚無已建立商品；請先至對應工作台建立包裝／壓克力／陳列架／KD 商品，或輸入有效實體 ID。';
       }
@@ -262,13 +275,15 @@
     var ready = $('rd-phys-ready-table');
     loadPhysicalEntities();
     if (!st) return;
+    var gen = ++physicalGen, pinned = tenant();
     st.textContent = '載入中…';
     if (fam) { fam.hidden = true; fam.textContent = ''; }
     if (ready) { ready.hidden = true; ready.textContent = ''; }
     Promise.all([
-      api('GET', '/api/physical-os/families'),
-      api('GET', '/api/physical-os/readiness'),
+      api('GET', '/api/physical-os/families', undefined, pinned),
+      api('GET', '/api/physical-os/readiness', undefined, pinned),
     ]).then(function (res) {
+      if (gen !== physicalGen) return;
       var fr = res[0];
       var rr = res[1];
       if (!fr.ok || !rr.ok) {
@@ -276,17 +291,18 @@
         return;
       }
       var items = fr.data.items || [];
-      st.textContent = '產品家族 ' + items.length + ' 筆 · 全域量產就緒：' + (rr.data.globalProductionReady ? '是（請留意）' : '否');
+      st.textContent = '產品家族 ' + items.length + ' 筆 · 全域量產就緒：' + (rr.data.globalProductionReady === true ? '是（請留意）' : rr.data.globalProductionReady === false ? '否' : '未知');
       if (fam) {
         var rows = items.map(function (it) {
           return {
             key: it && (it.name || it.id || it.family) || '—',
-            kind: 'bool',
-            value: !!(it && it.ready),
+            kind: it && typeof it.ready === 'boolean' ? 'bool' : '',
+            value: it && it.ready,
+            label: it && (it.label || it.truthLabel),
             note: (it && it.summary) || (it && it.description) || '',
           };
         });
-        if (!rows.length) rows.push({ key: '（無資料）', kind: 'bool', value: false, note: '' });
+        if (!rows.length) rows.push({ key: '（無資料）', value: null, note: '' });
         fam.appendChild(buildTable(rows));
         fam.hidden = false;
       }
@@ -294,7 +310,7 @@
         ready.appendChild(buildTable(overviewRows(rr.data)));
         ready.hidden = false;
       }
-    }).catch(function (e) { st.textContent = '載入失敗：' + e; });
+    }).catch(function (e) { if (gen === physicalGen) st.textContent = '載入失敗：' + e; });
   }
 
 
@@ -456,6 +472,7 @@
       activeConfirm = null;
       box.hidden = true;
       lockIds(cfg.fields, false);
+      if (reloadEntitiesAfterConfirm) { reloadEntitiesAfterConfirm = false; loadPhysicalEntities(); }
     });
     ok.addEventListener('click', function () {
       if (!held || postBusy || activeConfirm !== box) return;
@@ -463,12 +480,13 @@
       held = null;
       activeConfirm = null;
       box.hidden = true;
-      lockIds(cfg.fields, false);
       postBusy = true;
       run.disabled = true;
       ok.disabled = true;
       var finish = function () {
         postBusy = false;
+        lockIds(cfg.fields, false);
+        if (reloadEntitiesAfterConfirm) { reloadEntitiesAfterConfirm = false; loadPhysicalEntities(); }
         run.disabled = false;
         ok.disabled = false;
       };
@@ -596,7 +614,7 @@
     fillTable($('rd-approvals-table'), [], [], function () {});
     if (st) st.textContent = '載入中…';
     if (apSt) apSt.textContent = '載入中…';
-    setPager('rd-history-prev', 'rd-history-next', historyOffset, false);
+    setPager('rd-history-prev', 'rd-history-next', 0, false);
     var eventsPath = '/api/release/events' + qs({
       entityId: entityId, limit: historyLimit, offset: historyOffset,
     });
@@ -620,7 +638,8 @@
           cellText(tr, rec.approvedAt);
           cellText(tr, rec.actor);
         });
-        setPager('rd-history-prev', 'rd-history-next', events.data.offset || 0, !!events.data.hasMore);
+        historyOffset = events.data.offset || 0;
+        setPager('rd-history-prev', 'rd-history-next', historyOffset, !!events.data.hasMore);
       }
       if (!approvals || !approvals.ok) {
         if (apSt) apSt.textContent = '載入失敗（HTTP ' + ((approvals && approvals.status) || 0) + '）';
@@ -653,7 +672,7 @@
     var at = ($('rd-snap-at') && $('rd-snap-at').value.trim()) || '';
     fillTable($('rd-snap-table'), [], [], function () {});
     st.textContent = '載入中…';
-    setPager('rd-snap-prev', 'rd-snap-next', snapOffset, false);
+    setPager('rd-snap-prev', 'rd-snap-next', 0, false);
     var path = '/api/commerce/snapshots' + qs({ at: at, limit: snapLimit, offset: snapOffset });
     api('GET', path, undefined, pinned).then(function (r) {
       if (gen !== snapGen) return;
@@ -672,7 +691,8 @@
         cellText(tr, rec.expiresAt);
         cellText(tr, rec.importedAt);
       });
-      setPager('rd-snap-prev', 'rd-snap-next', r.data.offset || 0, !!r.data.hasMore);
+      snapOffset = r.data.offset || 0;
+      setPager('rd-snap-prev', 'rd-snap-next', snapOffset, !!r.data.hasMore);
     }).catch(function (e) {
       if (gen !== snapGen) return;
       fillTable($('rd-snap-table'), [], [], function () {});
@@ -689,18 +709,20 @@
   }
 
   function loadLifestyle() {
-    var pinned = tenant();
+    var pinned = tenant(), gen = ++lifestyleGen;
     $('lf-list').textContent = '';
+    $('lf-status').textContent = '載入中…';
     api('GET', '/api/readiness/lifestyle-fixtures/requests', undefined, pinned).then(function (r) {
-      if (pinned !== tenant()) return;
+      if (gen !== lifestyleGen || pinned !== tenant()) return;
       var list = $('lf-list'); list.textContent = '';
       if (!r.ok) { $('lf-status').textContent = '載入失敗'; return; }
+      $('lf-status').textContent = (r.data.items || []).length ? '' : '此租戶尚無資料';
       (r.data.items || []).forEach(function (item) {
         var li = document.createElement('li');
         li.textContent = item.briefId + ' · ' + item.status + ' · QA: ' + item.qaStatus + ' · ' + item.truthLabel;
         list.appendChild(li);
       });
-    }).catch(function () { if (pinned === tenant()) $('lf-status').textContent = '載入失敗：網路錯誤'; });
+    }).catch(function () { if (gen === lifestyleGen && pinned === tenant()) $('lf-status').textContent = '載入失敗：網路錯誤'; });
   }
 
   function boot() {
@@ -714,7 +736,7 @@
       api('POST', '/api/readiness/lifestyle-fixtures/requests', body, pinned).then(function (r) {
         if (pinned !== tenant()) return;
         $('lf-status').textContent = r.ok ? (r.data.status + ' · QA: ' + r.data.qaStatus + ' · ' + r.data.truthLabel) : '操作失敗（HTTP ' + r.status + '）';
-        if (pinned === tenant()) loadLifestyle();
+        if (r.ok && pinned === tenant()) loadLifestyle();
       }).catch(function () { $('lf-status').textContent = '操作失敗：網路錯誤'; }).finally(function () { submit.disabled = false; });
     });
     try {
@@ -724,6 +746,12 @@
     if ($('rd-tenant')) {
       $('rd-tenant').addEventListener('change', function (e) {
         try { localStorage.setItem('fox3d.tenant', e.target.value.trim()); } catch (x) { /* */ }
+        showNotice('', false);
+        ['rd-evidence-out', 'rd-rel-out', 'rd-safe-out', 'rd-phys-out', 'rd-com-out'].forEach(function (id) {
+          var out = $(id); if (out) { out.textContent = ''; out.hidden = true; }
+        });
+        var physInput = $('rd-phys-entity');
+        if (physInput) { physInput.value = ''; physInput.removeAttribute('data-from-select'); }
         loadLifestyle();
         loadOverview();
         loadKpi();

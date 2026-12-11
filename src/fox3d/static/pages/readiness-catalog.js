@@ -109,9 +109,10 @@
 
   var pending = null;
   var catalogEpoch = 0;
+  var listGen = 0, publicationGen = 0;
 
   function tenant() {
-    return document.getElementById('rd-tenant').value.trim();
+    return document.getElementById('rd-tenant').value.trim() || 'sonaqueen-home';
   }
 
   function clearCatalogView() {
@@ -352,7 +353,9 @@
   function ask(path, body) {
     dialogError.textContent = '';
     clearActionStatus();
+    if (dialog.open || confirm.disabled) return;
     pending = { path: path, body: body, tenant: tenant() };
+    [source, sourceId, name, skuIds, key, releaseId, successor, document.getElementById('rd-tenant')].forEach(function (el) { el.disabled = true; });
     snapshot.textContent = JSON.stringify(pending, null, 2);
     dialog.returnValue = '';
     dialog.showModal();
@@ -372,6 +375,13 @@
     ask('/releases/' + encodeURIComponent(releaseId.value.trim()) + '/supersede', { successor: successor.value.trim() });
   };
 
+  dialog.addEventListener('close', function () {
+    if (!confirm.disabled) {
+      pending = null;
+      [source, sourceId, name, skuIds, key, releaseId, successor, document.getElementById('rd-tenant')].forEach(function (el) { el.disabled = false; });
+    }
+  });
+
   dialog.addEventListener('cancel', function (event) {
     if (confirm.disabled) event.preventDefault();
   });
@@ -380,7 +390,7 @@
   };
   confirm.onclick = function () {
     var pinned = pending;
-    if (!pinned) return;
+    if (!pinned || confirm.disabled) return;
     confirm.disabled = true;
     cancel.disabled = true;
     request(pinned.path, 'POST', pinned.body, pinned.tenant)
@@ -393,21 +403,27 @@
       .finally(function () {
         confirm.disabled = false;
         cancel.disabled = false;
+        if (!dialog.open) {
+          pending = null;
+          [source, sourceId, name, skuIds, key, releaseId, successor, document.getElementById('rd-tenant')].forEach(function (el) { el.disabled = false; });
+        }
       });
   };
 
   function refreshCatalog() {
     var tid = tenant();
-    var epoch = catalogEpoch;
+    var epoch = catalogEpoch, gen = ++listGen;
+    skuWrap.hidden = true; releaseWrap.hidden = true;
+    skuStatus.textContent = '載入中…'; releaseStatus.hidden = true;
     refresh.disabled = true;
     return Promise.all([request('/skus', 'GET', null, tid), request('/releases', 'GET', null, tid)])
       .then(function (parts) {
-        if (epoch !== catalogEpoch || tid !== tenant()) return;
+        if (gen !== listGen || epoch !== catalogEpoch || tid !== tenant()) return;
         renderCatalogLists(parts[0].items || [], parts[1].items || []);
       })
-      .catch(showError)
+      .catch(function (e) { if (gen === listGen && epoch === catalogEpoch && tid === tenant()) { skuStatus.textContent = '載入失敗'; showError(e); } })
       .finally(function () {
-        if (epoch === catalogEpoch) refresh.disabled = false;
+        if (gen === listGen && epoch === catalogEpoch) refresh.disabled = false;
       });
   }
 
@@ -420,18 +436,20 @@
     }
     publication.disabled = true;
     clearActionStatus();
-    var epoch = catalogEpoch;
+    var epoch = catalogEpoch, gen = ++publicationGen;
+    publicationPanel.hidden = true;
+    actionStatus.hidden = false; actionStatus.textContent = '載入中…';
     request('/skus/' + encodeURIComponent(sid) + '/publication', 'GET', null, tid)
       .then(function (data) {
-        if (epoch !== catalogEpoch || tid !== tenant()) return;
+        if (gen !== publicationGen || epoch !== catalogEpoch || tid !== tenant()) return;
         renderPublication(data);
         actionStatus.hidden = false;
         actionStatus.textContent = '已載入出版包草稿預覽。';
         actionStatus.classList.remove('err');
       })
-      .catch(showError)
+      .catch(function (e) { if (gen === publicationGen && epoch === catalogEpoch && tid === tenant()) showError(e); })
       .finally(function () {
-        if (epoch === catalogEpoch) publication.disabled = false;
+        if (gen === publicationGen && epoch === catalogEpoch) publication.disabled = false;
       });
   };
 
