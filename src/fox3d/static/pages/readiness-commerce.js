@@ -74,11 +74,13 @@
   }
 
   function lockForm() {
+    document.getElementById('rd-tenant').disabled = true;
     keyInput.disabled = true;
     submit.disabled = true;
   }
 
   function unlockForm() {
+    document.getElementById('rd-tenant').disabled = false;
     keyInput.disabled = false;
     submit.disabled = false;
   }
@@ -86,6 +88,7 @@
   function load() {
     var pinned = tenant();
     var token = ++epoch;
+    list.textContent = '載入中…';
     return fetch('/api/readiness/commerce-packs/requests?limit=20&offset=0', {
       headers: { 'X-Tenant-Id': pinned, Accept: 'application/json' }
     }).then(function (response) {
